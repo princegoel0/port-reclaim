@@ -1,5 +1,9 @@
+import { isIP } from "node:net";
+import type { Protocol } from "./process.js";
+
 export interface CliOptions {
   ports: number[];
+  services?: string[];
   help: boolean;
   version: boolean;
   yes: boolean;
@@ -7,52 +11,63 @@ export interface CliOptions {
   noColor: boolean;
   json: boolean;
   match?: string;
-}
-
-const HELP_FLAGS = new Set(["--help", "-h"]);
-const VERSION_FLAGS = new Set(["--version", "-v"]);
-const YES_FLAGS = new Set(["--yes", "-y", "--force", "-f"]);
-const LIST_FLAGS = new Set(["--list", "-l"]);
-const NO_COLOR_FLAGS = new Set(["--no-color"]);
-const JSON_FLAGS = new Set(["--json", "-j"]);
-const MATCH_FLAGS = new Set(["--match", "-m"]);
-
-function parsePort(value: string): number | undefined {
-  if (!/^\d+$/.test(value)) return undefined;
-  const port = Number(value);
-  return port >= 1 && port <= 65535 ? port : undefined;
+  doctor?: boolean;
+  check?: boolean;
+  confirm?: boolean;
+  gracefulOnly?: boolean;
+  timeoutMs?: number;
+  protocol?: Protocol;
+  host?: string;
+  workspace?: string;
+  docker?: boolean;
 }
 
 export function parseArgs(argv: string[]): CliOptions | undefined {
   const options: CliOptions = { ports: [], help: false, version: false, yes: false, list: false, noColor: false, json: false };
-  for (let index = 0; index < argv.length; index += 1) {
+  const flags: Record<string, keyof CliOptions> = {
+    "--help": "help", "-h": "help", "--version": "version", "-v": "version",
+    "--yes": "yes", "-y": "yes", "--force": "yes", "-f": "yes",
+    "--list": "list", "-l": "list", "--json": "json", "-j": "json",
+    "--no-color": "noColor", "--check": "check", "--confirm": "confirm",
+    "--graceful-only": "gracefulOnly", "--docker": "docker",
+  };
+  const values = new Set(["--match", "-m", "--protocol", "--host", "--timeout", "--workspace"]);
+  const seen = new Set<string>();
+  for (let index = 0; index < argv.length; index++) {
     const arg = argv[index];
-    if (MATCH_FLAGS.has(arg)) {
-      const value = argv[index + 1];
-      if (value === undefined || value.startsWith("-") || options.match !== undefined) return undefined;
-      options.match = value;
-      index += 1;
-    } else if (arg.startsWith("--match=")) {
-      const value = arg.slice("--match=".length);
-      if (!value || options.match !== undefined) return undefined;
-      options.match = value;
-    } else if (HELP_FLAGS.has(arg)) {
-      options.help = true;
-    } else if (VERSION_FLAGS.has(arg)) {
-      options.version = true;
-    } else if (YES_FLAGS.has(arg)) {
-      options.yes = true;
-    } else if (LIST_FLAGS.has(arg)) {
-      options.list = true;
-    } else if (NO_COLOR_FLAGS.has(arg)) {
-      options.noColor = true;
-    } else if (JSON_FLAGS.has(arg)) {
-      options.json = true;
-    } else {
-      const port = parsePort(arg);
-      if (port === undefined) return undefined;
+    const equal = arg.indexOf("=");
+    const flag = equal < 0 ? arg : arg.slice(0, equal);
+    if (values.has(flag)) {
+      const key = flag === "-m" ? "--match" : flag;
+      if (seen.has(key)) return undefined;
+      seen.add(key);
+      const value = equal < 0 ? argv[++index] : arg.slice(equal + 1);
+      if (!value || value.startsWith("-")) return undefined;
+      if (key === "--match") options.match = value;
+      if (key === "--workspace") options.workspace = value;
+      if (key === "--protocol") {
+        if (value !== "tcp" && value !== "udp") return undefined;
+        options.protocol = value;
+      }
+      if (key === "--host") {
+        if (!isIP(value)) return undefined;
+        options.host = value;
+      }
+      if (key === "--timeout") {
+        if (!/^\d+$/.test(value) || Number(value) < 1 || Number(value) > 60000) return undefined;
+        options.timeoutMs = Number(value);
+      }
+    } else if (Object.hasOwn(flags, arg)) {
+      Object.assign(options, { [flags[arg]]: true });
+    } else if (arg === "doctor" && index === 0) {
+      options.doctor = true;
+    } else if (/^\d+$/.test(arg)) {
+      const port = Number(arg);
+      if (port < 1 || port > 65535) return undefined;
       if (!options.ports.includes(port)) options.ports.push(port);
-    }
+    } else if (/^[a-zA-Z][\w-]*$/.test(arg) && arg !== "doctor") {
+      (options.services ??= []).push(arg);
+    } else return undefined;
   }
   return options;
 }

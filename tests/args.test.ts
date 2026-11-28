@@ -28,7 +28,7 @@ test("parses --match with a pattern", () => {
 });
 
 test("rejects invalid input", () => {
-  assert.equal(parseArgs(["abc"]), undefined);
+  assert.deepEqual(parseArgs(["abc"])?.services, ["abc"]);
   assert.equal(parseArgs(["0"]), undefined);
   assert.equal(parseArgs(["65536"]), undefined);
   assert.equal(parseArgs(["3000", "--nope"]), undefined);
@@ -37,4 +37,20 @@ test("rejects invalid input", () => {
   assert.equal(parseArgs(["--match", "--yes"]), undefined);
   assert.equal(parseArgs(["--match", "a", "--match", "b"]), undefined);
   assert.equal(parseArgs(["--match="]), undefined);
+});
+
+test("parses diagnostics, named services and explicit endpoint selection", () => {
+  const options = parseArgs(["doctor", "web", "api", "--protocol=tcp", "--host", "::1", "--workspace", "../..", "--docker", "--json", "--check"]);
+  assert.equal(options?.doctor, true);
+  assert.equal(options?.docker, true);
+  assert.equal(options?.check, true);
+  assert.deepEqual(options?.services, ["web", "api"]);
+  assert.equal(options?.host, "::1");
+  assert.equal(options?.workspace, "../..");
+  assert.equal(options?.protocol, "tcp");
+});
+
+test("validates shutdown and selection flags", () => {
+  assert.equal(parseArgs(["3000", "--timeout", "5000", "--graceful-only", "--confirm"])?.timeoutMs, 5000);
+  for (const args of [["--timeout", "0"], ["--timeout", "60001"], ["--timeout", "1.5"], ["--host", "localhost"], ["--protocol", "icmp"], ["--workspace"], ["--host=127.0.0.1", "--host=::1"]]) assert.equal(parseArgs(args), undefined);
 });

@@ -29,3 +29,8 @@ export { loadConfig, parsePackageConfig, parseReclaimignore } from "./config.js"
 export type { ReclaimConfig } from "./config.js";
 export { parseArgs } from "./args.js";
 export type { CliOptions } from "./args.js";
+export { inspectPorts, reclaimPorts } from "./reclaim.js";
+export type { InspectOptions, ReclaimOptions, ReclaimResult, PortReport, ReportState } from "./reclaim.js";
+export { parseConfig, ConfigError } from "./config.js";
+export { socketMatches, parseDockerContainers } from "./process.js";
+export type { Selection, TerminateOptions, ParentProcess, DockerContainer } from "./process.js";

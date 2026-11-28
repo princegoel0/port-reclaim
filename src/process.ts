@@ -11,16 +11,25 @@ const execFileAsync = promisify(execFile);
 export type Protocol = "tcp" | "udp";
 
 export type PortState = "free" | "occupied" | "unknown";
+export type ProbeResult = PortState | "unsupported";
+
+export interface Selection { protocol?: Protocol; host?: string }
+export interface TerminateOptions { timeoutMs?: number; gracefulOnly?: boolean; expectedIdentity?: string; expectedAgeMs?: number }
+export interface ParentProcess { pid: number; name: string }
+export interface DockerContainer { id: string; name: string; service?: string; project?: string; port: number; protocol: Protocol; host: string }
 
 export interface PortProcess {
   pid: number;
   name: string;
   cwd?: string;
+  identity?: string;
   protocol?: Protocol;
   ageMs?: number;
   ports?: number[];
   refusal?: string;
   alwaysConfirm?: boolean;
+  sockets?: ListenerRow[];
+  parent?: ParentProcess;
 }
 
 export interface HostListener {
@@ -31,24 +40,21 @@ export interface HostListener {
 }
 
 export interface ProcessRunner {
-  discover(port: number): Promise<PortProcess[]>;
-  discoverListening(match: RegExp): Promise<PortProcess[]>;
-  terminate(pid: number): Promise<void>;
-  probe(port: number): Promise<PortState>;
-  hostListener(port: number): Promise<HostListener | null>;
-}
-
-interface Discovered {
-  pid: number;
-  name: string;
-  protocol: Protocol;
-  ageMs?: number;
+  discover(port: number, selection?: Selection): Promise<PortProcess[]>;
+  discoverListening(match: RegExp, selection?: Selection): Promise<PortProcess[]>;
+  terminate(pid: number, options?: TerminateOptions): Promise<void>;
+  identity?(pid: number): Promise<string | undefined>;
+  probe(port: number, selection?: Selection): Promise<PortState>;
+  hostListener(port: number, selection?: Selection): Promise<HostListener | null>;
+  parent?(pid: number): Promise<ParentProcess | undefined>;
+  containers?(port: number, selection?: Selection): Promise<DockerContainer[]>;
 }
 
 export interface ListenerRow {
   pid: number;
   port: number;
   protocol: Protocol;
+  address?: string;
 }
 
 const DOCKER_PROCESS = /docker|vpnkit/i;
@@ -108,10 +114,11 @@ export function parseNetstatListeners(output: string): ListenerRow[] {
     const port = Number(columns[1]?.split(":").at(-1));
     const pid = Number(columns.at(-1));
     if (!Number.isInteger(port) || port <= 0 || !Number.isInteger(pid) || pid <= 0) continue;
-    const key = `${pid}:${port}:${protocol}`;
+    const address = columns[1].slice(0, columns[1].lastIndexOf(":")).replace(/^\[|\]$/g, "");
+    const key = `${pid}:${port}:${protocol}:${address}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    rows.push({ pid, port, protocol: protocol.toLowerCase() as Protocol });
+    rows.push({ pid, port, protocol: protocol.toLowerCase() as Protocol, address });
   }
   return rows;
 }
@@ -120,18 +127,25 @@ export function parseUnixLsofListeners(output: string, protocol: Protocol): List
   const rows: ListenerRow[] = [];
   const seen = new Set<string>();
   let pid = 0;
+  let family = "";
   for (const line of output.split(/\r?\n/)) {
     if (line.startsWith("p")) {
       pid = Number(line.slice(1));
+      family = "";
       continue;
     }
+    if (line.startsWith("t")) { family = line.slice(1); continue; }
     if (!line.startsWith("n") || !Number.isInteger(pid) || pid <= 0) continue;
-    const port = Number(line.slice(1).split(":").at(-1));
+    const endpoint = line.slice(1).split("->")[0];
+    const port = Number(endpoint.split(":").at(-1));
     if (!Number.isInteger(port) || port <= 0) continue;
-    const key = `${pid}:${port}`;
+    let address = endpoint.slice(0, endpoint.lastIndexOf(":")).replace(/^\[|\]$/g, "");
+    if (address === "*" && family === "IPv4") address = "0.0.0.0";
+    if (address === "*" && family === "IPv6") address = "::";
+    const key = `${pid}:${port}:${address}`;
     if (seen.has(key)) continue;
     seen.add(key);
-    rows.push({ pid, port, protocol });
+    rows.push({ pid, port, protocol, address });
   }
   return rows;
 }
@@ -163,6 +177,7 @@ export interface ProcessRow {
   pid: number;
   name: string;
   ageMs?: number;
+  identity?: string;
   protocol?: Protocol;
 }
 
@@ -186,7 +201,11 @@ export function parsePipeTable(output: string): ProcessRow[] {
     const pid = Number(columns[0]);
     if (!Number.isInteger(pid) || pid <= 0 || seen.has(pid)) continue;
     seen.add(pid);
-    rows.push({ pid, name: columns[1].trim() || "unknown", ageMs: readAge(columns[2]), protocol: readProtocol(columns[3]) });
+    const modern = columns.length >= 5;
+    const rawIdentity = columns[3]?.trim();
+    const identity = modern && !readProtocol(rawIdentity) ? rawIdentity : undefined;
+    const protocol = readProtocol(modern ? columns[4] : columns[3]);
+    rows.push({ pid, name: columns[1].trim() || "unknown", ageMs: readAge(columns[2]), ...(identity ? { identity } : {}), protocol });
   }
   return rows;
 }
@@ -195,14 +214,21 @@ export function parsePsTable(output: string): ProcessRow[] {
   const rows: ProcessRow[] = [];
   const seen = new Set<number>();
   for (const line of output.split(/\r?\n/)) {
-    // pid and etime are single tokens, so everything after them is args - which procps only
-    // leaves untruncated when it is the final column.
-    const match = /^\s*(\d+)\s+(\S+)\s+(.+)$/.exec(line);
-    if (!match) continue;
-    const pid = Number(match[1]);
+    // pid and etime are single tokens; lstart is five C-locale tokens; args must be last because
+    // procps truncates any earlier args column to a fixed width.
+    const match = /^\s*(\d+)\s+(\S+)\s+([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}\s+\d{4})\s+(.+)$/.exec(line);
+    const legacy = /^\s*(\d+)\s+(\S+)\s+(.+)$/.exec(line);
+    const parsed = match ?? legacy;
+    if (!parsed) continue;
+    const pid = Number(parsed[1]);
     if (!Number.isInteger(pid) || pid <= 0 || seen.has(pid)) continue;
     seen.add(pid);
-    rows.push({ pid, name: commandName(match[3]), ageMs: parseEtime(match[2]) });
+    rows.push({
+      pid,
+      name: commandName(match ? match[4] : legacy![3]),
+      ageMs: parseEtime(parsed[2]),
+      ...(match ? { identity: `unix:${match[3].trim().replace(/\s+/g, " ")}` } : {}),
+    });
   }
   return rows;
 }
@@ -219,30 +245,25 @@ export function commandName(args: string): string {
   return segments[segments.length - 1] ?? "unknown";
 }
 
-async function run(command: string, args: string[], checked = false): Promise<string> {
+async function run(command: string, args: string[], env: NodeJS.ProcessEnv = process.env): Promise<string> {
   try {
-    const result = await execFileAsync(command, args, { windowsHide: true, maxBuffer: 1024 * 1024 });
+    const result = await execFileAsync(command, args, { windowsHide: true, timeout: 10000, maxBuffer: 8 * 1024 * 1024, env });
     return result.stdout;
   } catch (error) {
     const processError = error as NodeJS.ErrnoException & { stdout?: string; stderr?: string };
-    if (processError.stdout) return processError.stdout;
     if (processError.code === "ENOENT") {
       throw new Error(`Required system command '${command}' was not found.`);
     }
-    if (checked) {
-      const detail = processError.stderr?.trim() || processError.message;
-      throw new Error(`Command '${command}' failed: ${detail}`);
-    }
-    return "";
+    // lsof uses exit 1 for no matching sockets; other failures must stay visible.
+    if (command === "lsof" && String(processError.code) === "1" && !processError.stderr?.trim()) return "";
+    if (command === "ps" && String(processError.code) === "1" && !processError.stderr?.trim()) return processError.stdout ?? "";
+    const detail = processError.stderr?.trim() || processError.message;
+    throw new Error(`Command '${command}' failed: ${detail}`);
   }
 }
 
 function byPid(rows: ProcessRow[]): Map<number, ProcessRow> {
   return new Map(rows.map((row) => [row.pid, row]));
-}
-
-function describe(pid: number, protocol: Protocol, info: ProcessRow | undefined): Discovered {
-  return { pid, protocol, name: info?.name ?? "unknown", ageMs: info?.ageMs };
 }
 
 function powershell(script: string): Promise<string> {
@@ -257,92 +278,167 @@ async function processNames(pids: number[]): Promise<Map<number, ProcessRow>> {
   // args last: procps truncates any earlier args column to a fixed width. comm/ucomm are not
   // usable as names - macOS cuts the path at 16 characters and Node 24 renames its main thread,
   // which would silently defeat every name-based protection rule.
-  return byPid(parsePsTable(await run("ps", ["-ww", "-p", pids.join(","), "-o", "pid=,etime=,args="])));
-}
-
-async function discoverUnix(port: number): Promise<Discovered[]> {
-  const protocols = new Map<number, Protocol>();
-  for (const pid of parseUnixLsof(await run("lsof", ["-nP", "-iUDP:" + port, "-Fp"]))) protocols.set(pid, "udp");
-  for (const pid of parseUnixLsof(await run("lsof", ["-nP", "-a", "-iTCP:" + port, "-sTCP:LISTEN", "-Fp"]))) protocols.set(pid, "tcp");
-  if (protocols.size === 0) return [];
-  const infos = await processNames([...protocols.keys()]);
-  return [...protocols].map(([pid, protocol]) => describe(pid, protocol, infos.get(pid)));
+  const rows = parsePsTable(await run("ps", ["-ww", "-p", pids.join(","), "-o", "pid=,etime=,lstart=,args="], { ...process.env, LC_ALL: "C" }));
+  if (process.platform === "linux") {
+    await Promise.all(rows.map(async (row) => { row.identity = await linuxProcessIdentity(row.pid); }));
+  }
+  return byPid(rows);
 }
 
 function windowsNameLoop(protocol: string): string {
   // StartTime is local-time, so compare against Now rather than UtcNow or the age comes out negative.
-  return `foreach ($id in $pids) { $proc = Get-Process -Id $id; if ($proc) { $age = ''; try { $age = [DateTime]::Now.Subtract($proc.StartTime).TotalMilliseconds } catch { }; Write-Output "$id|$($proc.ProcessName)|$age|${protocol}" } else { Write-Output "$id|unknown||${protocol}" } }`;
+  // Ticks are an immutable identity; age is only display metadata.
+  return `foreach ($id in $pids) { $proc = Get-Process -Id $id; if ($proc) { $age = ''; $identity = ''; try { $age = [DateTime]::Now.Subtract($proc.StartTime).TotalMilliseconds; $identity = "windows:$($proc.StartTime.Ticks)" } catch { }; Write-Output "$id|$($proc.ProcessName)|$age|$identity|${protocol}" } else { Write-Output "$id|unknown|||${protocol}" } }`;
 }
 
 function windowsNamesScript(pids: number[]): string {
   return [`$pids = @(${pids.join(",")})`, windowsNameLoop("")].join("; ");
 }
 
-async function discoverWindows(port: number): Promise<Discovered[]> {
-  // netstat is an order of magnitude cheaper than a PowerShell cold start, so it decides
-  // whether anything is on the port; PowerShell is only paid for when a name is needed.
-  const entries = parseNetstatPids(await run("netstat.exe", ["-ano"]), port);
-  if (entries.length === 0) return [];
-  const infos = await processNames(entries.map((entry) => entry.pid));
-  return entries.map((entry) => describe(entry.pid, entry.protocol, infos.get(entry.pid)));
-}
-
 async function listUnixSockets(): Promise<ListenerRow[]> {
-  const tcp = await run("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fpn"]);
-  const udp = await run("lsof", ["-nP", "-iUDP", "-Fpn"]);
+  const tcp = await run("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fptn"]);
+  const udp = await run("lsof", ["-nP", "-iUDP", "-Fptn"]);
   return [...parseUnixLsofListeners(tcp, "tcp"), ...parseUnixLsofListeners(udp, "udp")];
 }
 
-async function discoverListening(match: RegExp): Promise<PortProcess[]> {
-  const rows = process.platform === "win32"
-    ? parseNetstatListeners(await run("netstat.exe", ["-ano"]))
-    : await listUnixSockets();
-  const sockets = new Map<number, { ports: number[]; protocol: Protocol }>();
-  for (const row of rows) {
-    const entry = sockets.get(row.pid);
-    if (!entry) {
-      sockets.set(row.pid, { ports: [row.port], protocol: row.protocol });
-    } else {
-      if (!entry.ports.includes(row.port)) entry.ports.push(row.port);
-      if (row.protocol === "tcp") entry.protocol = "tcp";
-    }
-  }
-  const infos = await processNames([...sockets.keys()]);
-  const candidates = [...infos].filter(([, info]) => match.test(info.name));
-  return Promise.all(candidates.map(async ([pid, info]) => ({
-    pid,
-    name: info.name,
-    protocol: sockets.get(pid)?.protocol,
-    ageMs: info.ageMs,
-    ports: sockets.get(pid)?.ports.sort((left, right) => left - right),
-    cwd: (await pidCwd(pid)) ?? undefined,
-    refusal: refusalReason(pid, info.name),
-    alwaysConfirm: isProtectedService(info.name),
-  })));
+export function socketMatches(socket: ListenerRow, selection: Selection = {}): boolean {
+  if (selection.protocol && socket.protocol !== selection.protocol) return false;
+  if (!selection.host) return true;
+  const host = normalizeAddress(selection.host);
+  const address = normalizeAddress(socket.address ?? "");
+  if (!address) return false;
+  // Socket tables do not expose IPV6_V6ONLY. Do not guess that an IPv6
+  // wildcard owns an IPv4 conflict: the bind probe reports unresolved cases.
+  if (address === "*") return false;
+  if (address === "::") return net.isIP(host) === 6;
+  if (host === "::") return net.isIP(address) === 6;
+  if (host === "0.0.0.0") return net.isIP(address) === 4;
+  return address === host || (address === "0.0.0.0" && net.isIP(host) === 4);
 }
 
-function probePort(port: number, protocol: Protocol): Promise<PortState> {
-  return new Promise((resolve) => {
-    if (protocol === "tcp") {
-      const server = net.createServer();
-      server.once("error", (error: NodeJS.ErrnoException) => resolve(error.code === "EADDRINUSE" ? "occupied" : "unknown"));
-      server.once("listening", () => server.close(() => resolve("free")));
-      server.listen(port);
-      return;
+function normalizeAddress(value: string): string {
+  if (net.isIP(value) === 6) {
+    const [address, scope] = value.split("%");
+    const canonical = new URL(`http://[${address}]/`).hostname.slice(1, -1);
+    const mapped = /^::ffff:([a-f0-9]+):([a-f0-9]+)$/i.exec(canonical);
+    if (mapped) {
+      const high = parseInt(mapped[1], 16), low = parseInt(mapped[2], 16);
+      return `${high >> 8}.${high & 255}.${low >> 8}.${low & 255}`;
     }
-    const socket = dgram.createSocket("udp4");
-    socket.once("error", (error: NodeJS.ErrnoException) => resolve(error.code === "EADDRINUSE" ? "occupied" : "unknown"));
-    socket.once("listening", () => socket.close(() => resolve("free")));
-    socket.bind(port);
+    return scope ? `${canonical}%${scope}` : canonical;
+  }
+  return value;
+}
+
+async function socketTable(): Promise<ListenerRow[]> {
+  return process.platform === "win32"
+    ? parseNetstatListeners(await run("netstat.exe", ["-ano"]))
+    : listUnixSockets();
+}
+
+async function describeSockets(rows: ListenerRow[], pids: number[]): Promise<PortProcess[]> {
+  const infos = await processNames(pids);
+  return Promise.all(pids.map(async (pid) => {
+    const sockets = rows.filter((row) => row.pid === pid);
+    const info = infos.get(pid);
+    const name = info?.name ?? "unknown";
+    return {
+      pid, name, ageMs: info?.ageMs, identity: info?.identity,
+      protocol: sockets.some((row) => row.protocol === "tcp") ? "tcp" as const : "udp" as const,
+      ports: [...new Set(sockets.map((row) => row.port))].sort((a, b) => a - b),
+      sockets,
+      cwd: await pidCwd(pid).catch(() => undefined) ?? undefined,
+      refusal: refusalReason(pid, name),
+      alwaysConfirm: isProtectedService(name) || name === "unknown",
+    };
+  }));
+}
+
+async function discoverListening(match: RegExp, selection: Selection = {}): Promise<PortProcess[]> {
+  const rows = await socketTable();
+  const pids = [...new Set(rows.filter((row) => socketMatches(row, selection)).map((row) => row.pid))];
+  return (await describeSockets(rows, pids)).filter((entry) => {
+    match.lastIndex = 0;
+    return match.test(entry.name);
   });
 }
 
-async function probePortState(port: number): Promise<PortState> {
-  const tcp = await probePort(port, "tcp");
-  if (tcp === "occupied") return "occupied";
-  const udp = await probePort(port, "udp");
-  if (udp === "occupied") return "occupied";
-  return tcp === "free" && udp === "free" ? "free" : "unknown";
+export function isUnsupportedAddressFamily(code: string | undefined, host: string): boolean {
+  return net.isIP(host) === 6 && (code === "EAFNOSUPPORT" || code === "EADDRNOTAVAIL");
+}
+
+const PROBE_TIMEOUT_MS = 1000;
+
+function probePort(port: number, protocol: Protocol, host: string): Promise<ProbeResult> {
+  return new Promise((resolve) => {
+    let settled = false;
+    let timer: NodeJS.Timeout | undefined;
+    const sockets = new Set<net.Socket>();
+    const finish = (result: ProbeResult) => {
+      if (settled) return;
+      settled = true;
+      if (timer) clearTimeout(timer);
+      resolve(result);
+    };
+    const failed = (error: NodeJS.ErrnoException) => {
+      if (error.code === "EADDRINUSE") finish("occupied");
+      else if (isUnsupportedAddressFamily(error.code, host)) finish("unsupported");
+      else finish("unknown");
+    };
+    if (protocol === "tcp") {
+      const server = net.createServer();
+      server.on("connection", (socket) => {
+        sockets.add(socket);
+        socket.once("close", () => sockets.delete(socket));
+        socket.destroy();
+      });
+      server.once("error", failed);
+      server.once("listening", () => server.close(() => finish("free")));
+      timer = setTimeout(() => {
+        for (const socket of sockets) socket.destroy();
+        server.close(() => finish("unknown"));
+      }, PROBE_TIMEOUT_MS);
+      server.listen({ port, host, ipv6Only: net.isIP(host) === 6 });
+    } else {
+      const socket = dgram.createSocket(net.isIP(host) === 6 ? "udp6" : "udp4");
+      socket.once("error", (error) => { try { socket.close(); } catch { /* bind never opened the socket */ } failed(error); });
+      socket.once("listening", () => socket.close(() => finish("free")));
+      timer = setTimeout(() => { try { socket.close(); } catch { /* bind never opened the socket */ } finish("unknown"); }, PROBE_TIMEOUT_MS);
+      socket.bind(port, host);
+    }
+  });
+}
+
+async function boundedProbe(port: number, protocol: Protocol, host: string, probe: (port: number, protocol: Protocol, host: string) => Promise<ProbeResult>): Promise<ProbeResult> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      probe(port, protocol, host),
+      new Promise<ProbeResult>((resolve) => { timer = setTimeout(() => resolve("unknown"), PROBE_TIMEOUT_MS); }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export async function probePortState(port: number, selection: Selection = {}, probe: (port: number, protocol: Protocol, host: string) => Promise<ProbeResult> = probePort): Promise<PortState> {
+  const protocols: Protocol[] = selection.protocol ? [selection.protocol] : ["tcp", "udp"];
+  // Windows can allow a wildcard bind alongside an address-specific listener.
+  // Check loopback explicitly as well; discovery covers other visible bindings.
+  const hosts = selection.host ? [selection.host] : ["0.0.0.0", "127.0.0.1", "::", "::1"];
+  let unknown = false;
+  for (const protocol of protocols) for (const host of hosts) {
+    const state = await boundedProbe(port, protocol, host, probe);
+    if (state === "occupied") return state;
+    if (state === "unsupported") {
+      // An explicitly selected IPv6 endpoint must remain verifiable. During default discovery,
+      // an OS without IPv6 simply has fewer applicable endpoints to check.
+      if (selection.host) unknown = true;
+      continue;
+    }
+    if (state === "unknown") unknown = true;
+  }
+  return unknown ? "unknown" : "free";
 }
 
 export function usesNatNetworking(networkingMode: string, distroName: string | undefined, procVersion: string): boolean {
@@ -392,7 +488,7 @@ async function windowsProcessName(pid: number): Promise<string> {
 // Under NAT, a Windows listener is invisible to lsof/ss and does not block binding, so the
 // port reads as free while Windows still answers localhost. These PIDs belong to a different
 // namespace and are reported only — they must never reach terminate().
-async function hostListener(port: number): Promise<HostListener | null> {
+async function hostListener(port: number, selection: Selection = {}): Promise<HostListener | null> {
   if (!(await detectWslNat())) return null;
   let output: string;
   try {
@@ -400,41 +496,177 @@ async function hostListener(port: number): Promise<HostListener | null> {
   } catch {
     return null;
   }
-  const [entry] = parseNetstatPids(output, port);
+  const entry = parseNetstatListeners(output).find((row) => row.port === port && socketMatches(row, selection));
   if (!entry) return null;
   const name = await windowsProcessName(entry.pid);
   if (isWslInfrastructure(name)) return null;
   return { pid: entry.pid, protocol: entry.protocol, name, kind: "windows" };
 }
 
+async function linuxProcessIdentity(pid: number): Promise<string | undefined> {
+  try {
+    const stat = await readFile(`/proc/${pid}/stat`, "utf8");
+    const close = stat.lastIndexOf(")");
+    if (close < 0) return undefined;
+    const fields = stat.slice(close + 2).trim().split(/\s+/);
+    const startTime = fields[19];
+    return startTime && /^\d+$/.test(startTime) ? `linux:${startTime}` : undefined;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+}
+
+async function unixProcessIdentity(pid: number): Promise<string | undefined> {
+  const output = await run("ps", ["-ww", "-p", String(pid), "-o", "lstart="], { ...process.env, LC_ALL: "C" });
+  const value = output.trim().replace(/\s+/g, " ");
+  return value ? `unix:${value}` : undefined;
+}
+
+async function windowsProcessIdentity(pid: number): Promise<string | undefined> {
+  const output = await powershell(`$ErrorActionPreference = 'SilentlyContinue'; $p = Get-Process -Id ${pid}; if ($p) { try { Write-Output $p.StartTime.Ticks } catch { } }`);
+  const value = output.trim();
+  return value && /^\d+$/.test(value) ? `windows:${value}` : undefined;
+}
+
+export function windowsTerminateScript(pid: number, options: TerminateOptions): string {
+  if (options.expectedIdentity && !/^windows:\d+$/.test(options.expectedIdentity)) throw new Error("Invalid Windows process identity.");
+  const expected = options.expectedIdentity ?? "";
+  const graceful = options.gracefulOnly ? "$true" : "$false";
+  return [
+    "$ErrorActionPreference = 'SilentlyContinue'",
+    `$p = Get-Process -Id ${pid} -ErrorAction SilentlyContinue`,
+    "if ($null -eq $p) { exit 0 }",
+    "$ErrorActionPreference = 'Stop'",
+    // Get-Process is lazy: force the handle open before reading identity so Kill cannot reopen
+    // a recycled PID later. Failure must stop execution, not fall through with an unpinned PID.
+    "try { $null = $p.Handle } catch { [Console]::Error.WriteLine('Could not acquire process handle.'); exit 2 }",
+    "try { $identity = 'windows:' + $p.StartTime.Ticks } catch { [Console]::Error.WriteLine('Could not establish process identity.'); exit 2 }",
+    `if ('${expected}' -and $identity -ne '${expected}') { [Console]::Error.WriteLine('PID ${pid} changed process identity before termination; it was not signalled.'); exit 3 }`,
+    `if (${graceful}) { [Console]::Error.WriteLine('Graceful-only termination is unavailable for Windows console processes. Stop the server in its original terminal.'); exit 4 }`,
+    "try { $p.Kill(); if (-not $p.WaitForExit(10000)) { [Console]::Error.WriteLine('Process did not exit after termination.'); exit 5 } } catch { [Console]::Error.WriteLine($_.Exception.Message); exit 1 }",
+  ].join("; ");
+}
+
+async function windowsTerminate(pid: number, options: TerminateOptions): Promise<void> {
+  // Keep the Process object and its pinned handle between the identity read and Kill. A separate
+  // taskkill invocation would leave a PID-reuse window between those operations.
+  await powershell(windowsTerminateScript(pid, options));
+}
+
+async function processIdentity(pid: number): Promise<string | undefined> {
+  if (process.platform === "linux") return linuxProcessIdentity(pid);
+  if (process.platform === "win32") return windowsProcessIdentity(pid);
+  return unixProcessIdentity(pid);
+}
+
+export function isIdentitySafeForPlatform(platform: NodeJS.Platform, identity: string | undefined, ageMs: number | undefined): boolean {
+  // macOS ps lstart has one-second resolution. A replacement started in the same second can
+  // share the token, so refuse targets younger than two seconds rather than claim uniqueness.
+  return platform !== "darwin" || !identity?.startsWith("unix:") || (ageMs !== undefined && ageMs >= 2000);
+}
+
+function alive(pid: number): boolean {
+  try { process.kill(pid, 0); return true; }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ESRCH") return false;
+    throw error;
+  }
+}
+
+async function parent(pid: number): Promise<ParentProcess | undefined> {
+  try {
+    const output = process.platform === "win32"
+      ? await powershell(`$p = Get-CimInstance Win32_Process -Filter "ProcessId = ${pid}"; if ($p) { Write-Output $p.ParentProcessId }`)
+      : await run("ps", ["-p", String(pid), "-o", "ppid="]);
+    const parentPid = Number(output.trim());
+    if (!Number.isInteger(parentPid) || parentPid <= 0) return undefined;
+    const info = (await processNames([parentPid])).get(parentPid);
+    return { pid: parentPid, name: info?.name ?? "unknown" };
+  } catch { return undefined; }
+}
+
+/** Parse only selected inspect fields; never return container environment or command secrets. */
+export function parseDockerContainers(output: string, port: number, selection: Selection = {}): DockerContainer[] {
+  const result: DockerContainer[] = [];
+  for (const line of output.split(/\r?\n/).filter(Boolean)) {
+    const entry = JSON.parse(line) as { id: string; name: string; service?: string; project?: string; ports?: Record<string, Array<{ HostIp: string; HostPort: string }> | null> };
+    for (const [key, bindings] of Object.entries(entry.ports ?? {})) {
+      const protocol = key.split("/")[1];
+      if (protocol !== "tcp" && protocol !== "udp") continue;
+      for (const binding of bindings ?? []) {
+        if (Number(binding.HostPort) !== port || !socketMatches({ pid: 0, port, protocol, address: binding.HostIp }, selection)) continue;
+        result.push({ id: entry.id, name: entry.name.replace(/^\//, ""), service: entry.service || undefined, project: entry.project || undefined, port, protocol, host: binding.HostIp });
+      }
+    }
+  }
+  return result;
+}
+
+export async function dockerEndpoint(inspect: () => Promise<string> = () => run("docker", ["context", "inspect", "--format", "{{.Endpoints.docker.Host}}"])): Promise<string> {
+  // Docker CLI gives DOCKER_HOST precedence over the selected context.
+  return process.env.DOCKER_HOST || (await inspect()).trim();
+}
+
+async function containers(port: number, selection: Selection = {}): Promise<DockerContainer[]> {
+  // Only inspect a local daemon: a remote Docker context cannot explain a local binding.
+  const endpoint = await dockerEndpoint();
+  if (!/^(unix:\/\/|npipe:\/\/)/.test(endpoint)) throw new Error("Docker diagnostics require a local unix or named-pipe endpoint; remote contexts are not inspected.");
+  const dockerArgs = ["--host", endpoint];
+  const env = { ...process.env, DOCKER_CONTEXT: undefined };
+  // Inspect host mappings explicitly: published container and host ports may differ.
+  const ids = (await run("docker", [...dockerArgs, "ps", "--quiet"], env)).trim().split(/\s+/).filter(Boolean);
+  if (!ids.length) return [];
+  if (ids.some((id) => !/^[a-f0-9]+$/i.test(id))) throw new Error("Docker returned an invalid container ID.");
+  const format = '{"id":{{json .Id}},"name":{{json .Name}},"service":{{json (index .Config.Labels "com.docker.compose.service")}},"project":{{json (index .Config.Labels "com.docker.compose.project")}},"ports":{{json .NetworkSettings.Ports}}}';
+  return parseDockerContainers(await run("docker", [...dockerArgs, "inspect", "--format", format, ...ids], env), port, selection);
+}
+
 export function createProcessRunner(): ProcessRunner {
-  return {
-    async discover(port) {
-      const discovered = process.platform === "win32" ? await discoverWindows(port) : await discoverUnix(port);
-      return Promise.all(discovered.map(async (entry) => ({
-        ...entry,
-        cwd: (await pidCwd(entry.pid)) ?? undefined,
-        refusal: refusalReason(entry.pid, entry.name),
-        alwaysConfirm: isProtectedService(entry.name),
-      })));
+  const runner: ProcessRunner = {
+    async discover(port, selection = {}) {
+      const rows = await socketTable();
+      const pids = [...new Set(rows.filter((row) => row.port === port && socketMatches(row, selection)).map((row) => row.pid))];
+      return describeSockets(rows, pids);
     },
     discoverListening,
-    async terminate(pid) {
+    async terminate(pid, options = {}) {
+      if (!Number.isInteger(pid) || pid <= SYSTEM_PID_CEILING || pid === process.pid) throw new Error("Refusing to signal an operating-system PID or port-reclaim itself.");
+      const timeoutMs = options.timeoutMs ?? 2000;
+      if (!Number.isInteger(timeoutMs) || timeoutMs < 1 || timeoutMs > 60000) throw new Error("timeoutMs must be between 1 and 60000.");
       if (process.platform === "win32") {
-        // Without /F, taskkill cannot end console processes such as node dev servers.
-        await run("taskkill.exe", ["/F", "/PID", String(pid), "/T"], true);
+        await windowsTerminate(pid, options);
         return;
       }
-      process.kill(pid, "SIGTERM");
-      await new Promise((resolve) => setTimeout(resolve, 250));
-      try {
-        process.kill(pid, 0);
-        process.kill(pid, "SIGKILL");
-      } catch {
-        // The process exited after SIGTERM.
+      const currentIdentity = await (runner.identity ? runner.identity(pid) : processIdentity(pid));
+      if (process.platform === "darwin" && !options.expectedIdentity) {
+        throw new Error(`macOS termination requires expectedIdentity from discovery; PID ${pid} was not signalled.`);
       }
+      if (options.expectedIdentity && currentIdentity !== options.expectedIdentity) {
+        if (!currentIdentity) return;
+        throw new Error(`PID ${pid} changed process identity before termination; it was not signalled.`);
+      }
+      if (!isIdentitySafeForPlatform(process.platform, options.expectedIdentity, options.expectedAgeMs)) {
+        throw new Error(`PID ${pid} is too new for safe macOS identity verification; it was not signalled.`);
+      }
+      try { process.kill(pid, "SIGTERM"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code === "ESRCH") return; throw error; }
+      const deadline = Date.now() + timeoutMs;
+      while (alive(pid) && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, Math.min(50, Math.max(1, deadline - Date.now()))));
+      if (!alive(pid)) return;
+      if (options.gracefulOnly) throw new Error(`PID ${pid} did not exit gracefully within ${timeoutMs} ms; it was not force-killed.`);
+      const beforeKill = await (runner.identity ? runner.identity(pid) : processIdentity(pid));
+      // The original process may have exited and its PID been recycled while we waited.
+      if (beforeKill !== currentIdentity) return;
+      if (!beforeKill) throw new Error(`Could not establish PID ${pid}'s process identity; it was not force-killed.`);
+      try { process.kill(pid, "SIGKILL"); }
+      catch (error) { if ((error as NodeJS.ErrnoException).code !== "ESRCH") throw error; }
     },
+    identity: processIdentity,
     probe: probePortState,
     hostListener,
+    parent,
+    containers,
   };
+  return runner;
 }

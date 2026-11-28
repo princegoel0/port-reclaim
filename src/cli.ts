@@ -1,42 +1,40 @@
 #!/usr/bin/env node
-
 import readline from "node:readline/promises";
 import process from "node:process";
-import path from "node:path";
 import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
-import { createProcessRunner, type HostListener, type PortProcess, type ProcessRunner } from "./process.js";
+import { createProcessRunner, socketMatches, type PortProcess, type ProcessRunner } from "./process.js";
 import { parseArgs } from "./args.js";
 import { loadConfig } from "./config.js";
+import { inspectPorts, reclaimPorts, type PortReport } from "./reclaim.js";
 import { paint, setColourMode } from "./style.js";
 
-const USAGE = `Usage: port-reclaim [options] [PORT ...]
+const USAGE = `Usage: port-reclaim [options] [PORT | SERVICE ...]
+       port-reclaim doctor [options] [PORT | SERVICE ...]
 
-Safely reclaim local ports held by stale development processes.
+Safely reclaim local ports, or diagnose conflicts without terminating anything.
 
-Options:
-  -l, --list         Report what is using each port without killing anything.
-  -y, --yes          Terminate processes without prompting (never overrides a refusal).
-  -m, --match REGEX  Reclaim every port held by a process whose name matches REGEX.
-  -j, --json         Print a machine-readable report; never terminates anything.
+  -l, --list          Report listeners without terminating anything.
+  -j, --json          Machine-readable report; never terminates anything.
+      --check         Read-only; exit 1 unless every selected port is verified free.
+  -y, --yes           Skip prompts, but never override a refusal or ignored port.
+      --confirm       Prompt even for a process in the current directory.
+  -m, --match REGEX   Select listeners by process name (case-insensitive).
+      --protocol P   Select tcp or udp (default: both).
+      --host IP      Select an IPv4/IPv6 binding address (default: all).
+      --timeout MS   Graceful shutdown and release verification budgets (1-60000; default 2000 each).
+      --graceful-only Never force-kill; unsupported for Windows console processes.
+      --workspace DIR Merge root-to-current-directory configuration and protections.
+      --docker       Optional read-only local Docker container diagnostics (doctor only).
       --no-color     Disable coloured output.
-  -h, --help         Show this help message.
-  -v, --version      Show the installed version.
+  -h, --help          Show this help.
+  -v, --version       Show the installed version.
 
-Ports may also come from the "port-reclaim" key in package.json:
-  "port-reclaim": { "ports": [3000, 5173], "ignore": [5432] }
-Ports listed in .reclaimignore (one per line, '#' starts a comment) are never touched.`;
+Configure ports, ignore, and services in port-reclaim.config.json or the
+"port-reclaim" key in package.json. .reclaimignore protects ports as well.
+Same directory does not prove a process is stale; use --confirm when unsure.`;
 
-function printUsage(): void {
-  console.error(USAGE);
-}
-
-function sameDirectory(left: string | undefined, right: string): boolean {
-  if (!left) return false;
-  const normalizedLeft = path.normalize(path.resolve(left));
-  const normalizedRight = path.normalize(path.resolve(right));
-  return process.platform === "win32" ? normalizedLeft.toLowerCase() === normalizedRight.toLowerCase() : normalizedLeft === normalizedRight;
-}
+function printUsage(): void { console.error(USAGE); }
 
 function formatAge(ageMs: number): string {
   const totalSeconds = Math.floor(ageMs / 1000);
@@ -77,31 +75,6 @@ async function confirm(portProcess: PortProcess, ports: number[]): Promise<boole
   return /^y(es)?$/i.test(answer.trim());
 }
 
-interface ReclaimOptions {
-  yes: boolean;
-  list: boolean;
-}
-
-async function resolveProcess(portProcess: PortProcess, runner: ProcessRunner, options: ReclaimOptions, ports: number[]): Promise<boolean> {
-  if (portProcess.refusal) {
-    console.error(paint("red", `${heading(ports)} is used by ${describe(portProcess)}. Refusing to kill it — ${portProcess.refusal}`));
-    return false;
-  }
-  const sameProject = sameDirectory(portProcess.cwd, process.cwd()) && !portProcess.alwaysConfirm;
-  if (!(sameProject || options.yes || await confirm(portProcess, ports))) return false;
-  await runner.terminate(portProcess.pid);
-  console.log(paint("green", `Released ${lowercaseHeading(ports)} from ${portProcess.name} (PID ${portProcess.pid}).`));
-  return true;
-}
-
-function reportProcess(portProcess: PortProcess, port: number): void {
-  const origin = sameDirectory(portProcess.cwd, process.cwd())
-    ? "matches the current directory"
-    : portProcess.cwd ? `'${portProcess.cwd}'` : "an unreadable working directory";
-  const refusal = portProcess.refusal ? ` ${paint("red", "[refused]")}` : "";
-  console.log(`Port ${port} is used by ${describe(portProcess)}${refusal} — ${origin}.`);
-}
-
 async function version(): Promise<string> {
   try {
     const pkg = JSON.parse(await readFile(new URL("../../package.json", import.meta.url), "utf8")) as { version?: string };
@@ -111,177 +84,118 @@ async function version(): Promise<string> {
   }
 }
 
-async function reclaimPort(port: number, runner: ProcessRunner, options: ReclaimOptions, known?: PortProcess[]): Promise<boolean> {
-  const portProcesses = known ?? await runner.discover(port);
-  if (portProcesses.length === 0) {
-    const state = await runner.probe(port);
-    if (state === "occupied") {
-      console.error(paint("red", `Port ${port} is in use by a process port-reclaim cannot see — it may belong to another user, an elevated process, or a socket still closing.`));
-      console.error(`Rerun with sudo or from an elevated PowerShell session, or inspect it with 'netstat -ano | findstr :${port}'.`);
-      return false;
-    }
-    const host = await runner.hostListener(port);
-    if (host) {
-      // Success is correct here: the port really is bindable in this namespace. The tool can
-      // report the host-side owner but cannot signal across the boundary, so it must not fail
-      // a chained dev script that will start fine.
-      console.error(paint("yellow", `Port ${port} is free inside WSL, but a Windows ${host.protocol} listener${host.name ? ` '${host.name}'` : ""} (PID ${host.pid}) already holds it.`));
-      console.error(`WSL2's default NAT networking keeps the two apart: a server started here binds fine, yet localhost:${port} from Windows still reaches the Windows process. Reclaim it from Windows, or set networkingMode=mirrored in .wslconfig.`);
-      return true;
-    }
-    if (options.list) {
-      console.log(state === "free" ? paint("green", `Port ${port} is free.`) : paint("yellow", `Port ${port} appears free but could not be verified.`));
-    }
-    return true;
+function reportHuman(report: PortReport, doctor: boolean): void {
+  if (report.message) {
+    const write = ["refused", "failed", "restarted", "unverifiable"].includes(report.state) ? console.error : console.log;
+    write(paint(report.state === "released" ? "green" : "yellow", report.message));
   }
-  let free = true;
-  for (const portProcess of portProcesses) {
-    if (options.list) {
-      reportProcess(portProcess, port);
-      continue;
-    }
-    if (!(await resolveProcess(portProcess, runner, options, [port]))) free = false;
+  if (report.state === "host-occupied" && report.host) {
+    console.error(paint("yellow", `Port ${report.port} is free inside WSL, but a Windows ${report.host.protocol} listener '${report.host.name ?? "unknown"}' (PID ${report.host.pid}) already holds it.`));
+    console.error("WSL NAT uses a separate port space. Inspect the Windows process from Windows if localhost reaches the wrong server.");
+  } else if (report.state === "invisible") {
+    console.error(`Port ${report.port} is in use by a process port-reclaim cannot see. Inspect it with ${process.platform === "win32" ? "an elevated PowerShell session" : "lsof or ss with the appropriate permissions"}.`);
+  } else if (report.state === "unverifiable" && !report.message) {
+    console.error(`Port ${report.port} could not be verified. Check the binding address, address-family support, and permissions.`);
+  } else if (report.state === "free") {
+    console.log(paint("green", `Port ${report.port} is free.`));
   }
-  return free;
-}
-
-function isValidPattern(pattern: string): boolean {
-  try {
-    new RegExp(pattern);
-    return true;
-  } catch {
-    return false;
+  for (const entry of report.processes) {
+    if (report.state === "released") continue;
+    console.log(`Port ${report.port} is used by ${describe(entry)}${entry.refusal ? " [refused]" : ""}.`);
+    if (!doctor && report.state === "restarted" && entry.parent) console.error(`  Parent: ${entry.parent.name} (PID ${entry.parent.pid}); inspect it for a watcher or supervisor.`);
+    if (!doctor) continue;
+    console.log(`  Project: ${entry.cwd ?? "unreadable"}`);
+    console.log(`  Parent: ${entry.parent ? `${entry.parent.name} (PID ${entry.parent.pid})` : "unavailable"}`);
+    console.log(`  Bindings: ${entry.sockets?.map((socket) => `${socket.address ?? "unknown"}:${socket.port}/${socket.protocol}`).join(", ") ?? "unavailable"}`);
+    console.log(`  Protection: ${entry.refusal ?? (entry.alwaysConfirm ? "confirmation required" : "configured ports and project policy apply")}`);
+    console.log(entry.refusal ? `  Next: ${entry.refusal}` : `  Next: stop the server in its original terminal, or run port-reclaim ${report.port} --confirm.`);
+    if (entry.parent) console.log("  If it returns after termination, inspect this parent for a watcher or supervisor.");
   }
-}
-
-async function reclaimMatching(runner: ProcessRunner, options: ReclaimOptions, pattern: string, ignored: Set<number>): Promise<number> {
-  const found = await runner.discoverListening(new RegExp(pattern, "i"));
-  const matches = found.filter((portProcess) => (portProcess.ports?.length ?? 0) > 0);
-  if (matches.length === 0) {
-    console.log(paint("dim", `No listening process matches '${pattern}'.`));
-    return 0;
+  for (const container of report.containers ?? []) {
+    console.log(`  Docker: ${container.name} (${container.id.slice(0, 12)})${container.service ? `; Compose service ${container.service}` : ""}${container.project ? `; project ${container.project}` : ""}`);
+    console.log(`  Suggested action: docker stop ${container.id}`);
   }
-  const sorted = matches.sort((left, right) => (left.ports?.[0] ?? 0) - (right.ports?.[0] ?? 0));
-  let exitCode = 0;
-  for (const portProcess of sorted) {
-    const ports = portProcess.ports ?? [];
-    const protectedPort = ports.find((port) => ignored.has(port));
-    if (protectedPort !== undefined) {
-      console.log(paint("yellow", `Skipping ${portProcess.name} (PID ${portProcess.pid}) — port ${protectedPort} is protected by .reclaimignore or config.`));
-      continue;
-    }
-    if (options.list) {
-      for (const port of ports) reportProcess(portProcess, port);
-      continue;
-    }
-    if (!(await resolveProcess(portProcess, runner, options, ports))) exitCode = 1;
-  }
-  return exitCode;
-}
-
-interface PortReport {
-  port: number;
-  state: "free" | "occupied" | "invisible" | "unverifiable" | "protected" | "host-occupied";
-  processes: PortProcess[];
-  host: HostListener | null;
-}
-
-async function describePort(port: number, runner: ProcessRunner, ignored: Set<number>): Promise<PortReport> {
-  if (ignored.has(port)) return { port, state: "protected", processes: [], host: null };
-  const processes = await runner.discover(port);
-  if (processes.length > 0) return { port, state: "occupied", processes, host: null };
-  const state = await runner.probe(port);
-  if (state === "occupied") return { port, state: "invisible", processes, host: null };
-  const host = await runner.hostListener(port);
-  if (host) return { port, state: "host-occupied", processes, host };
-  return { port, state: state === "free" ? "free" : "unverifiable", processes, host: null };
-}
-
-async function reportJson(ports: number[], runner: ProcessRunner, ignored: Set<number>): Promise<number> {
-  const results: PortReport[] = [];
-  for (const port of ports) results.push(await describePort(port, runner, ignored));
-  console.log(JSON.stringify({ ports: results }));
-  return 0;
-}
-
-async function reportMatchJson(runner: ProcessRunner, pattern: string, ignored: Set<number>): Promise<number> {
-  const found = await runner.discoverListening(new RegExp(pattern, "i"));
-  const byPort = new Map<number, PortProcess[]>();
-  for (const portProcess of found) {
-    for (const port of portProcess.ports ?? []) {
-      const listed = byPort.get(port);
-      if (listed) listed.push(portProcess);
-      else byPort.set(port, [portProcess]);
-    }
-  }
-  const results: PortReport[] = [];
-  for (const port of [...byPort.keys()].sort((left, right) => left - right)) {
-    results.push(ignored.has(port)
-      ? { port, state: "protected", processes: [], host: null }
-      : { port, state: "occupied", processes: byPort.get(port) ?? [], host: null });
-  }
-  console.log(JSON.stringify({ match: pattern, ports: results }));
-  return 0;
+  for (const warning of report.warnings ?? []) console.error(`  Diagnostic warning: ${warning}`);
 }
 
 export async function main(argv: string[] = process.argv.slice(2), runner: ProcessRunner = createProcessRunner()): Promise<number> {
   const options = parseArgs(argv);
-  if (!options) {
-    printUsage();
-    return 2;
-  }
+  if (!options) { printUsage(); return 2; }
   setColourMode(options.noColor ? "never" : "auto");
-  if (options.help) {
-    console.log(USAGE);
-    return 0;
-  }
-  if (options.version) {
-    console.log(await version());
-    return 0;
-  }
-  if (options.json && options.yes) {
-    console.error(paint("red", "port-reclaim: --json only reports and never terminates, so it cannot be combined with --yes."));
+  if (options.help) { console.log(USAGE); return 0; }
+  if (options.version) { console.log(await version()); return 0; }
+  if (options.yes && (options.json || options.check || options.doctor || options.confirm)) {
+    console.error("port-reclaim: --json, --check and doctor only report and never terminate; --confirm also cannot be combined with --yes.");
     return 2;
   }
-
-  const config = await loadConfig(process.cwd());
-  const ignored = new Set(config.ignore);
-
+  if (options.docker && !options.doctor) { console.error("--docker requires doctor."); return 2; }
+  let pattern: RegExp | undefined;
   if (options.match !== undefined) {
-    if (!isValidPattern(options.match)) {
-      console.error(paint("red", `port-reclaim: '${options.match}' is not a valid regular expression.`));
-      return 2;
-    }
-    if (options.ports.length > 0) {
-      console.error(paint("red", "port-reclaim: pass either ports or --match, not both."));
-      printUsage();
-      return 2;
-    }
-    if (options.json) return reportMatchJson(runner, options.match, ignored);
-    return reclaimMatching(runner, options, options.match, ignored);
+    try { pattern = new RegExp(options.match, "i"); }
+    catch { console.error(`'${options.match}' is not a valid regular expression.`); return 2; }
+    if (options.ports.length || options.services?.length) { console.error("Pass either ports or --match, not both."); return 2; }
   }
-
-  const ports = options.ports.length > 0 ? options.ports : config.ports;
-  if (ports.length === 0) {
-    printUsage();
-    return 2;
-  }
-  if (options.json) return reportJson(ports, runner, ignored);
-
-  let exitCode = 0;
-  for (const port of ports) {
-    if (ignored.has(port)) {
-      console.log(paint("yellow", `Port ${port} is protected by .reclaimignore or config — skipped.`));
-      continue;
+  let ports: number[];
+  try {
+    const config = await loadConfig(process.cwd(), options.workspace);
+    ports = [...options.ports];
+    for (const name of options.services ?? []) {
+      if (!config.services || !Object.hasOwn(config.services, name)) throw new Error(`Unknown service '${name}'. Configure it in services.`);
+      ports.push(...config.services[name]);
     }
-    if (!(await reclaimPort(port, runner, options))) exitCode = 1;
+    if (!ports.length && !pattern) ports = config.ports;
+  } catch (error) { console.error(`port-reclaim: ${(error as Error).message}`); printUsage(); return 2; }
+  if (pattern) {
+    let found: PortProcess[];
+    try {
+      found = await runner.discoverListening(pattern, options);
+    } catch (error) {
+      if (options.json) console.log(JSON.stringify({ match: options.match, ports: [], error: (error as Error).message }));
+      else console.error(paint("red", `port-reclaim: ${(error as Error).message}`));
+      return 1;
+    }
+    ports = [...new Set(found.flatMap((entry) => entry.sockets
+      ? entry.sockets.filter((socket) => socketMatches(socket, options)).map((socket) => socket.port)
+      : entry.ports ?? []))].sort((a, b) => a - b);
+    if (!ports.length) {
+      if (options.json) console.log(JSON.stringify({ match: options.match, ports: [] }));
+      else console.log(`No listening process matches '${options.match}'.`);
+      return 0;
+    }
   }
-  return exitCode;
+  ports = [...new Set(ports)];
+  if (!ports.length) { printUsage(); return 2; }
+  if (options.json || options.list || options.doctor || options.check) {
+    let reports: PortReport[];
+    try {
+      reports = await inspectPorts(ports, options, runner);
+    } catch (error) {
+      if (options.json) console.log(JSON.stringify({ ports: [], error: (error as Error).message }));
+      else console.error(paint("red", `port-reclaim: ${(error as Error).message}`));
+      return 1;
+    }
+    if (options.json) console.log(JSON.stringify({ ...(pattern ? { match: options.match } : {}), ports: reports }));
+    else for (const report of reports) reportHuman(report, !!options.doctor);
+    return options.check && reports.some((report) => report.state !== "free") ? 1 : 0;
+  }
+  const result = await reclaimPorts(ports, { ...options, match: pattern, alwaysConfirm: options.confirm, confirm }, runner);
+  const released = new Map<number, { entry: PortProcess; ports: number[] }>();
+  for (const report of result.ports) {
+    if (report.state === "released") {
+      for (const entry of report.processes) {
+        const prior = released.get(entry.pid);
+        if (prior) prior.ports.push(report.port);
+        else released.set(entry.pid, { entry, ports: [report.port] });
+      }
+    } else reportHuman(report, false);
+  }
+  for (const { entry, ports: freed } of released.values()) console.log(paint("green", `Released ${lowercaseHeading(freed)} from ${entry.name} (PID ${entry.pid}); verified free.`));
+  return result.ok ? 0 : 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().then((code) => process.exit(code)).catch((error: Error) => {
+  main().then((code) => process.exitCode = code).catch((error: Error) => {
     console.error(paint("red", `port-reclaim: ${error.message}`));
-    process.exit(1);
+    process.exitCode = 1;
   });
 }
