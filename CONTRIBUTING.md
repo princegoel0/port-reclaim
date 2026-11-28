@@ -24,10 +24,15 @@ and nothing will warn you. Add it to `package.json` in the same commit as the te
 
 ### Platform rules
 
-- **One OS call per port.** Discovery must not spawn a process per PID. A cold
-  `powershell.exe` start costs roughly 0.7s against the product's two-second budget
-  ([PRD §5.3](PRD.md)); `netstat`/`lsof` decides what is on a port and a single batched lookup
-  fetches the names of every PID found.
+- **Batch process metadata.** Discovery reads the socket table (one `netstat` on
+  Windows, one TCP and one UDP `lsof` on Unix), then fetches names for selected
+  PIDs in one batch. Keep complete socket ownership for protection checks.
+  Revalidation and bounded bind verification are intentional safety costs.
+- **Require stable process identity.** Discovery must include an immutable start identity, and
+  high-level reclaim must pass it as `expectedIdentity` before signalling. A PID alone is not an
+  identity: it can be recycled during confirmation or the Unix grace period. macOS exposes only
+  one-second resolution, so low-level callers must also pass `expectedAgeMs` and targets younger
+  than two seconds are refused.
 - **Never let an OS failure look like an empty result.** Distinguish "ran and found nothing"
   from "could not run". A mistyped PowerShell cmdlet name was swallowed this way and shipped
   broken for a full release.
@@ -39,9 +44,12 @@ and nothing will warn you. Add it to `package.json` in the same commit as the te
 Releases are cut from git tags and published by GitHub Actions through npm trusted publishing.
 There is no token to configure and nothing to publish by hand:
 
-1. Update [CHANGELOG.md](CHANGELOG.md) and bump `version` in `package.json`.
+1. Update [CHANGELOG.md](CHANGELOG.md) and bump `version` in both `package.json`
+   and the root entries in `package-lock.json`. Run `npm test` and `npm pack --dry-run`.
 2. `git push origin main`, then `git tag vX.Y.Z && git push origin vX.Y.Z`.
-3. The Release workflow runs the test suite, publishes to npm with provenance, then opens the
+3. The Release workflow gates publishing on the full Ubuntu/macOS/Windows and
+   Node 18/20/22/24 test matrix, checks that the tag matches the package version,
+   publishes to npm with provenance, then opens the
    matching GitHub Release using that version's `CHANGELOG.md` section as the notes.
 
 Keep the changelog section header in `## [X.Y.Z]` form — the workflow matches on it, and falls

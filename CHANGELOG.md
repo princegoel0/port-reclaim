@@ -5,6 +5,72 @@ All notable changes to `port-reclaim` are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) while treating `0.x` minor
 bumps as potentially breaking for the programmatic API.
 
+## [0.6.0] - 2026-11-28
+
+### Added
+
+- Read-only `doctor` diagnostics with socket addresses, protocol, project, uptime,
+  parent process, protection, and suggested next steps.
+- `--check` for script preflight, including JSON output and nonzero status for
+  occupied, protected, unverifiable, and WSL host-side conflicts.
+- `--protocol tcp|udp` and `--host IP` selection with individual socket metadata.
+- Configurable `--timeout` (default 2000 ms for each shutdown/verification phase)
+  and Unix `--graceful-only` shutdown. Windows graceful-only explicitly refuses.
+- Replacement-listener detection after termination, including parent metadata
+  when available; replacement processes are never automatically terminated.
+- Standalone `port-reclaim.config.json`, named services, explicit `--workspace`
+  inheritance, an editor JSON schema, and cross-language integration recipes.
+- `--confirm` to require approval even for same-directory processes.
+- Policy-aware `inspectPorts()` and `reclaimPorts()` APIs with typed outcomes,
+  automatic config protection, optional confirmation callbacks, and injectable runners.
+- Optional `doctor --docker` inspection of local container host-port mappings and
+  Compose labels. Docker commands are read-only; unavailable daemons produce warnings.
+- Tag releases now require the full OS/Node test matrix and a matching package
+  version. Packed artifacts exclude compiled tests and include recipes and schema.
+
+### Fixed
+
+- Explicit port reclamation now protects a PID that also owns an ignored port,
+  including sockets outside the selected protocol or address.
+- Reclaim verifies release instead of claiming success immediately after signalling.
+  Unknown bind results fail safely. Windows probes include explicit loopback binds. Default
+  discovery treats an unsupported IPv6 family as not applicable; an explicitly selected IPv6
+  endpoint remains unverifiable rather than silently free.
+- Process identity and protections are refreshed after confirmation across **every** requested
+  port, including ports that were initially free; multiple requested ports held by one PID cause
+  only one termination. A stable process-start identity is required and revalidated immediately
+  before signalling. Linux and Windows use high-resolution start identities; macOS exposes only
+  one-second resolution, so processes younger than two seconds are refused rather than risking a
+  same-second PID replacement. Low-level macOS termination requires both `expectedIdentity` and
+  `expectedAgeMs` from discovery.
+- Configuration parsing reports malformed JSON, invalid settings, misspelled keys,
+  and read failures instead of silently discarding protections.
+- Every non-protected requested port is re-inspected after candidate processing, including
+  initially free ports and declined/refused reports, so an unrelated process or Windows host
+  listener cannot leave a stale `free` report. Existing refusal diagnostics are preserved.
+- TCP probes destroy accepted connections and have a bounded lifetime, preventing a client from
+  keeping `--check`, doctor, or reclaim pending indefinitely.
+- Windows termination validates and kills through one retained PowerShell process handle, closing
+  the PID-reuse gap between identity inspection and a separate `taskkill` launch.
+- Exported `parsePipeTable` and `parsePsTable` accept their legacy layouts; protocol tokens are
+  never interpreted as process identities.
+- JSON mode emits a structured error document on operational discovery failures.
+- Docker diagnostics honor `DOCKER_HOST` precedence over `DOCKER_CONTEXT`.
+- OS commands have bounded execution and surface failures. Connected UDP parsing
+  uses the local endpoint rather than accidentally selecting the remote port.
+
+### Changed
+
+- **Behavior change:** protected targets now exit 1 in reclaim mode; read-only
+  reports retain exit 0 unless `--check` is requested.
+- **Behavior change:** malformed config and ignore entries now exit 2. Correct
+  previously ignored invalid entries before upgrading.
+- Unix grace time is configurable instead of a fixed 250 ms. Windows terminates
+  only the selected PID, no longer its potentially unrelated descendants.
+- Socket parser results retain separate addresses. Runner selection and shutdown
+  arguments are optional additions; high-level APIs enforce the shared policy.
+- Same-directory matching remains a convenience, not a claim of staleness.
+
 ## [0.5.0] - 2026-10-27
 
 ### Added
@@ -149,6 +215,7 @@ bumps as potentially breaking for the programmatic API.
   belongs to the current project and after confirmation otherwise. Cross-platform for macOS,
   Linux, and Windows.
 
+[0.6.0]: https://github.com/princegoel0/port-reclaim/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/princegoel0/port-reclaim/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/princegoel0/port-reclaim/compare/v0.4.0...v0.4.1
 [0.4.0]: https://github.com/princegoel0/port-reclaim/compare/v0.3.0...v0.4.0

@@ -1,2 +1,6 @@
 node_modules/
 dist/
+
+# Launch copy is drafted locally and not published with the package,
+# unlike docs/ which would normally be committed.
+docs/launch/
