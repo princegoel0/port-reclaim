@@ -16,7 +16,27 @@ permissions:
   id-token: write
 
 jobs:
+  validate:
+    if: github.event_name == 'push'
+    name: Validate Node ${{ matrix.node }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [18, 20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
   release:
+    needs: validate
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.validate.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -38,6 +58,14 @@ jobs:
 
       - run: npm test
         if: github.event_name == 'push'
+
+      - name: Verify tag version and package contents
+        if: github.event_name == 'push'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          node --input-type=module -e 'import fs from "node:fs"; const p = JSON.parse(fs.readFileSync("package.json", "utf8")); if (process.env.RELEASE_TAG !== `v${p.version}`) throw new Error("Tag must match package version");'
+          npm pack --dry-run
 
       - run: npm publish --provenance --access public
         if: github.event_name == 'push'
