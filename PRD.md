@@ -1,9 +1,9 @@
 # PRD: Smart Port Reclaimer (`port-reclaim`)
 
-## Current release: 0.6.0
+## Current release: 0.7.0
 
 The specification below records the original design and measurements through
-0.5.0. The 0.6.0 behavior in README.md and CHANGELOG.md supersedes it where noted:
+0.5.0. The 0.6.0 and 0.7.0 behaviour in README.md and CHANGELOG.md supersedes it where noted:
 
 - Reclaim and the high-level library API share policy, protection, and verification.
   Every discovered process carries a stable start identity, revalidated immediately before
@@ -22,13 +22,23 @@ The specification below records the original design and measurements through
   labels without stopping containers or starting Docker.
 - Invalid configuration and unverifiable reclamation fail visibly. Ignored
   targets fail reclaim commands so chained startup cannot imply readiness.
+- `planReclaim()` and `--dry-run` evaluate the same policy as a real run without signalling or
+  prompting, so automation can see the outcome before it authorises one.
+- Reports are versioned (`schemaVersion`) and carry stable `ReasonCode` values plus non-elevating
+  `nextSteps`; `report.schema.json` defines the shape.
+- Configuration gains provenance (`config explain`), linting, migration, named profiles, worktree
+  scoping, and `serviceMeta`. Malformed input always fails visibly; `suggest-port` included.
+- `--force` is scoped to `init` and no longer aliases `--yes`, so it can never authorise a kill.
+- Read-only diagnosis widens with `inspect --all`, `explain --error-text`, `doctor --watch`,
+  `doctor --environment`, and a redacted `doctor --bundle`.
 - Version 0.3 performance measurements below are historical, not 0.6 benchmarks.
   Complete socket ownership, post-prompt revalidation, and release verification
   deliberately add work. Metadata remains batched across selected PIDs.
 
-Standalone binaries, process-launch wrappers, background auto-killing, and a GUI
-remain deferred. Release readiness requires platform tests and package inspection;
-tag publishing is gated by the full existing OS/Node matrix.
+Background auto-killing, a GUI, and shipped standalone binaries remain deferred; 0.7.0 adds a
+process-launch wrapper (`run`), opt-in redacted conflict history, and a Node SEA configuration
+generator, but the binary itself is still built from source. Release readiness requires platform
+tests and package inspection; tag publishing is gated by the full existing OS/Node matrix.
 
 ## 1. Overview
 ### 1.1 The Problem

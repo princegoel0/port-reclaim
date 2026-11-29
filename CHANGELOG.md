@@ -5,6 +5,70 @@ All notable changes to `port-reclaim` are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) while treating `0.x` minor
 bumps as potentially breaking for the programmatic API.
 
+## [0.7.0] - 2026-11-29
+
+### Added
+
+- **Policy, planning, and schemas:**
+  - `planReclaim()` API and `--dry-run` CLI mode using the shared policy evaluator without signalling or prompting.
+  - Read-only owner/binding/parent/Docker diagnosis for protected ports while retaining `protected` status and refusal to terminate.
+  - Versioned report schema (`schemaVersion: 1`, `report.schema.json`) and stable `ReasonCode` values across CLI JSON and library APIs.
+  - `--same-project-only` automation policy (conflicts with `--yes` and `--confirm`).
+  - Complete confirmation impact summary and scope-expansion revalidation guard.
+  - Actionable, non-elevating `nextSteps` diagnostics mapped from reason codes.
+  - `AbortSignal` cancellation (`ReclaimCancelledError`) and structured `onEvent` lifecycle events.
+- **Configuration, provenance, and onboarding:**
+  - Unambiguous `--service <name>` and `service:<name>` forms to avoid subcommand collisions.
+  - `config explain`, `config lint` (`--strict`), `config migrate` (`--dry-run` / `--apply`), and `config catalog`.
+  - `init` / `init --write` static project port discovery (`package.json`, Compose, `.env*` port keys only, Vite config).
+  - Named configuration `--profile`, Git worktree context/profiles, and `serviceMeta`.
+  - Endpoint objects (`{port, host, protocol, label}`) are accepted in `ports` and `services`, validated,
+    carried through config merges and migrations, and listed by `config explain`. They are metadata in this
+    release; `--host` and `--protocol` remain the selection mechanism.
+- **Performance and platform coverage:**
+  - Batched `discoverMany()` observation snapshot across requested and protected ports.
+  - Benchmark script (`npm run bench`) and deterministic call-count regression tests.
+  - `doctor --environment` capability report, Linux `ss` fallback when `lsof` is absent, namespace/bind diagnostics, and formalized `DiscoveryProvider` contract.
+- **Diagnostics, ergonomics, and integrations:**
+  - `doctor --watch` (with `--duration` and `--ndjson`), conflict timeline grouping, supervisor hints, and redacted `doctor --bundle`.
+  - `explain --error-text`, `inspect --all`, accessible text labels (`MESSAGES`), shell `completion` (`bash`, `zsh`, `fish`, `powershell`).
+  - `suggest-port`, `run --port <p> -- <cmd>`, `waitForReady()`, opt-in redacted `history` (`--record-history`), framework adapters (`integrations/adapters/`), VS Code extension scaffold (`integrations/vscode/`), and Node SEA config generator (`scripts/build-sea.mjs`).
+
+### Changed
+
+- **Breaking for `--json` consumers:** the per-port report replaces `message` with `reasonCode`, `reason`,
+  `observedState`, `protected` and `nextSteps`, and every document now carries a top-level `schemaVersion`.
+  `report.schema.json` describes the shape and the version number is the compatibility contract.
+- Read-only reports derive `SAME_PROJECT` / `FOREIGN_PROJECT` from the owners actually found, instead of
+  labelling every occupied port `FOREIGN_PROJECT`.
+- `--force` / `-f` no longer aliases `--yes`. It only overwrites a config for `init` and is rejected
+  elsewhere, so it can never silently authorise terminating a process.
+- The published package now includes `integrations/` and `report.schema.json`, and exposes
+  `port-reclaim/package.json` through `exports` so embedders can locate the CLI entry point.
+
+### Fixed
+
+- `suggest-port` no longer swallows a malformed config or `.reclaimignore`. It exits 2 with the offending
+  path like every other mode, instead of returning a suggestion with the protection list silently emptied.
+- `config migrate --apply` preserves endpoint objects. It previously rewrote `ports` from parsed numbers and
+  silently discarded each entry's `host`, `protocol` and `label`; config merges dropped them as well.
+- `config lint` honours the Git worktree context, so it can no longer disagree with `config explain` about
+  the effective port list in a secondary worktree.
+- `--dry-run` reports the strictest outcome across all owners of a port instead of stopping at the first
+  refusal, applies `--match` the way a real run does, and unions each PID's affected ports, so a plan cannot
+  promise a release that the run would not deliver.
+- A cancellation during the protected-port probe aborts the operation instead of continuing with a partial
+  set of protected PIDs.
+- Scope-expansion revalidation considers every socket seen across all requested ports, not only the first.
+- `discoverMany()` applies the protocol/address selection when filing an owner under a port, so batched
+  discovery can no longer report a UDP-only owner as occupying a TCP-selected port.
+- `doctor --bundle` and `--record-history` hide paths outside the project and home directory entirely
+  (`<EXTERNAL>`) instead of leaving foreign absolute paths intact, redact free-text fields too, and report
+  which replacements actually happened instead of asserting them.
+- `--ready-http` and `--ready-tcp` are removed: they were accepted but never acted on. `waitForReady()`
+  remains available as a library API.
+- The help text, shell completion list and README now cover every accepted subcommand and flag.
+
 ## [0.6.0] - 2026-11-28
 
 ### Added
@@ -215,6 +279,7 @@ bumps as potentially breaking for the programmatic API.
   belongs to the current project and after confirmation otherwise. Cross-platform for macOS,
   Linux, and Windows.
 
+[0.7.0]: https://github.com/princegoel0/port-reclaim/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/princegoel0/port-reclaim/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/princegoel0/port-reclaim/compare/v0.4.1...v0.5.0
 [0.4.1]: https://github.com/princegoel0/port-reclaim/compare/v0.4.0...v0.4.1

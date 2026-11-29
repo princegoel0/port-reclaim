@@ -92,8 +92,12 @@ The tool does not reserve ports for the application started next.
 | `-l`, `--list` | Read-only listener report. |
 | `-j`, `--json` | Machine-readable inspection; never terminates anything. |
 | `--check` | Read-only; exit 1 unless every selected port is verified free. Combines with `--json`. |
+| `--dry-run` | Show what a reclaim would do — reclaim, confirm, or refuse — without signalling or prompting. |
 | `-y`, `--yes` | Skip prompts, but never override refusals or ignored ports. |
 | `--confirm` | Ask even for same-directory processes; incompatible with `--yes`. |
+| `--same-project-only` | Reclaim same-directory dev servers and decline everything else without prompting. |
+| `--service NAME` | Select a configured service unambiguously; `service:NAME` works as a positional too. |
+| `--profile NAME` | Apply a named configuration profile. |
 | `-m`, `--match REGEX` | Select listening processes by case-insensitive command-name regex. |
 | `--protocol tcp\|udp` | Select one protocol; default is both. |
 | `--host IP` | Select an IPv4 or IPv6 address; default is all. Hostnames are not accepted. |
@@ -101,13 +105,33 @@ The tool does not reserve ports for the application started next.
 | `--graceful-only` | No forceful fallback; unsupported for Windows console processes. |
 | `--workspace DIR` | Explicit workspace root for shared config and protections. |
 | `--docker` | With `doctor`, identify containers through an optional local Docker CLI. |
+| `--environment` | With `doctor`, report tool capabilities and the network namespace. |
+| `--watch`, `--duration`, `--ndjson` | With `doctor`, follow state changes over a window, optionally as NDJSON. |
+| `--bundle FILE` | With `doctor`, write a redacted support bundle for sharing. |
+| `--record-history` | Append redacted conflict entries to `.port-reclaim-history.json`. |
 | `--no-color` | Disable ANSI colours. Also honors `NO_COLOR` and `FORCE_COLOR`. |
 | `-h`, `--help` | Show usage. |
 | `-v`, `--version` | Show version. |
 
-`doctor`, `--json`, and `--check` reject `--yes`. `--list` remains read-only even
-if `--yes` is supplied. Selection chooses a **process** through its sockets; it
-cannot close only one socket within a process.
+### Subcommands
+
+| Command | Meaning |
+| --- | --- |
+| `doctor [PORT...]` | Read-only diagnosis: owners, bindings, parent, protection, next steps. |
+| `config explain\|lint\|migrate\|catalog` | Effective configuration, its sources, and safe upgrades. |
+| `init [--write] [--force]` | Discover project ports from `package.json`, Compose, `.env*` and Vite config. |
+| `inspect --all` | Every listening process on the machine, with protection annotations. |
+| `explain --error-text TEXT` | Turn an `EADDRINUSE` message or local URL into a port selection. |
+| `suggest-port [--start-port N]` | Propose a free port, skipping protected ones. Never reserves it. |
+| `run --port N -- COMMAND` | Reclaim the port, then start the command in the same invocation. |
+| `history [list\|summary\|clear]` | Inspect or clear the opt-in redacted conflict history. |
+| `completion bash\|zsh\|fish\|powershell` | Print shell completion for the accepted surface. |
+
+`--yes` is rejected together with `--json`, `--check`, `--confirm`,
+`--same-project-only`, and `doctor`; `--json` may still combine with `--yes` when
+`--dry-run` is present, because a plan terminates nothing. `--list` remains
+read-only even if `--yes` is supplied. Selection chooses a **process** through its
+sockets; it cannot close only one socket within a process.
 
 IPv6 socket tables do not reliably expose whether a wildcard socket also accepts
 IPv4. With an explicit IPv4 `--host`, the tool avoids guessing that an IPv6-only
@@ -170,7 +194,10 @@ file is applied after the package key. A nonempty `ports` list overrides earlier
 defaults; service names override earlier definitions; ignored ports accumulate.
 Explicit CLI ports/services replace configured default ports. Service names must
 start with a letter, contain only letters, numbers, underscores or hyphens, and
-cannot be `doctor`.
+cannot be one of the reserved subcommand names (`doctor`, `config`, `init`,
+`inspect`, `explain`, `run`, `suggest-port`, `completion`, `history`); the bare
+positional form resolves to a service, so use `--service NAME` for a name that
+could otherwise read as a subcommand.
 
 `.reclaimignore` adds protected ports, one per line, with optional comments:
 
@@ -212,12 +239,21 @@ ignored.
 port-reclaim 3000 5173 --json
 ```
 
-The report contains a `ports` array. Each entry has `port`, `state`, `processes`,
-and `host`. Inspection states are `free`, `occupied`, `invisible` (owner not
-visible), `unverifiable`, `protected`, and `host-occupied`. Diagnostic reports may
-also include `parent` on processes, plus `containers` and `warnings` on ports.
-Process `sockets` retain individual addresses and protocols; `protocol` is a
-legacy summary, and `ports` includes all observed ports owned by the PID.
+Every document carries a top-level `schemaVersion` (currently `1`) and a `ports`
+array. Each entry has `port`, `state`, `observedState`, `protected`, `reasonCode`,
+`processes`, and `host`. Inspection states are `free`, `occupied`, `invisible`
+(owner not visible), `unverifiable`, `protected`, and `host-occupied`;
+`observedState` keeps the pre-action state while `state` reports the outcome.
+Diagnostic reports may also include `parent` on processes, plus `containers`,
+`warnings`, and non-elevating `nextSteps` on ports. Process `sockets` retain
+individual addresses and protocols; `protocol` is a legacy summary, and `ports`
+includes all observed ports owned by the PID. [report.schema.json](report.schema.json)
+defines the shape, and the version number is the compatibility contract.
+
+`--dry-run` adds `ok`, `observedAt`, `policy`, and per-port `action`
+(`would-reclaim`, `would-confirm`, `would-refuse`, `no-action`), `reason`, and
+`affectedPorts`, which is the union of every port that terminating that PID would
+release.
 
 | Code | Meaning |
 | --- | --- |
@@ -241,10 +277,37 @@ ports are occupied. Use `--check` when exit status should reflect availability.
 See [integration recipes](docs/recipes.md) for Python/FastAPI/Django, Go, Java,
 Make, PowerShell, npm/pnpm/Yarn, monorepos, and CI.
 
+## Framework adapters and editor integration
+
+The package ships importable adapters under `integrations/adapters/`:
+
+```js
+// vite.config.js
+import { portReclaimVitePlugin } from "port-reclaim/integrations/adapters/vite-plugin.mjs";
+
+export default { plugins: [portReclaimVitePlugin({ port: 5173, sameProjectOnly: true })] };
+```
+
+`nextjs-preflight.mjs` and `python-preflight.py` do the same for a Next dev server and a
+Uvicorn start. Every adapter plans before it acts and only reclaims same-directory
+processes, so a framework start never terminates an unrelated service.
+
+`integrations/vscode/` is an extension scaffold offering read-only inspect, a dry-run plan,
+and an explicitly confirmed reclaim. It is a scaffold: it still needs packaging with `vsce`
+and has not been published to a marketplace.
+
+## Conflict history
+
+`--record-history` appends redacted conflict entries to `.port-reclaim-history.json` in the
+current directory. An entry keeps the port, state, reason code, owner name, and a path
+reduced to `<CWD>`, `<HOME>` or `<EXTERNAL>`; command lines and environment variables are
+never written. The file is opt-in, capped at 200 entries, and belongs in `.gitignore`.
+`port-reclaim history list|summary|clear` reads and removes it.
+
 ## Programmatic use
 
 ```js
-import { inspectPorts, reclaimPorts } from "port-reclaim";
+import { inspectPorts, planReclaim, reclaimPorts } from "port-reclaim";
 
 const reports = await inspectPorts([3000], { protocol: "tcp", doctor: true });
 console.log(reports);
@@ -263,11 +326,18 @@ if (!result.ok) console.error(result.ports);
 ```
 
 Both functions load current-directory protection settings automatically. Options
-include `cwd`, `workspace`, `ignore`, `host`, and `protocol`. Reclaim also supports
-`yes`, `alwaysConfirm`, `confirm`, `timeoutMs`, `gracefulOnly`, and a `match` regex.
-Additional `ignore` ports combine with file-based protections. Without a callback,
-processes requiring confirmation are declined. `yes` and `alwaysConfirm` conflict.
-The library never creates terminal prompts or writes logs.
+include `cwd`, `workspace`, `profile`, `worktreeKey`, `ignore`, `host`, `protocol`,
+`doctor`, `docker`, `signal`, and an `onEvent` lifecycle callback. Reclaim and plan also
+support `yes`, `alwaysConfirm`, `sameProjectOnly`, `timeoutMs`, `gracefulOnly`, and a
+`match` regex; reclaim additionally takes a `confirm` callback. Additional `ignore` ports
+combine with file-based protections. Without a callback, processes requiring confirmation
+are declined. `yes` and `alwaysConfirm` conflict, as do `yes` and `sameProjectOnly`.
+`signal` aborts between phases and rejects with a `ReclaimCancelledError` carrying the
+phase and the partial report. The library never creates terminal prompts or writes logs.
+
+`planReclaim(ports, options)` runs the same evaluator and returns the actions a real run
+would take — `would-reclaim`, `would-confirm`, `would-refuse`, `no-action` — without
+signalling or prompting.
 
 Reclaim results include `ok` and per-port states, adding `released`, `declined`,
 `refused`, `restarted`, and `failed` to inspection states. Invalid arguments,
@@ -282,7 +352,22 @@ revalidates that identity before signalling and before any Unix forceful fallbac
 both `expectedIdentity` and `expectedAgeMs`; targets younger than two seconds are refused because the
 available start identity has only one-second resolution. Prefer `reclaimPorts` for those guarantees. Runner discovery and probes
 accept an optional `{ protocol, host }`; `parent(pid)` and `containers(port)` are
-optional diagnostic methods. Types are exported with the package.
+optional diagnostic methods. Types are exported with the package; a TypeScript consumer also
+needs `@types/node`, because the declarations reference Node's own types.
+
+## Upgrading from 0.6
+
+- `--json` reports are versioned and reshaped: every document carries `schemaVersion`, and each
+  port now reports `reasonCode`, `observedState`, `protected` and `nextSteps` instead of the old
+  `message` string. Pin on `schemaVersion` and read [report.schema.json](report.schema.json).
+- `--yes` no longer arrives implicitly through `--force`. `--force` is an `init` flag only and is
+  rejected elsewhere, so it can never authorise terminating a process.
+- `config migrate --apply` keeps `{port, host, protocol, label}` endpoint objects instead of
+  flattening each entry to a bare number.
+- `--ready-http` and `--ready-tcp` are removed: they were parsed but never acted on. Use the
+  exported `waitForReady()` instead.
+- `doctor --bundle` hides paths outside the project and home directory entirely, and now reports
+  which replacements it actually performed.
 
 ## Upgrading from 0.5
 
