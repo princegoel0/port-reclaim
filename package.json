@@ -1,6 +1,6 @@
 {
   "name": "port-reclaim",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "description": "Free up a port already in use: find and kill the process holding it (EADDRINUSE). Cross-platform, zero-config, Docker-safe.",
   "author": "princegoel0",
   "license": "MIT",
@@ -11,7 +11,9 @@
     ".": {
       "types": "./dist/src/index.d.ts",
       "default": "./dist/src/index.js"
-    }
+    },
+    "./package.json": "./package.json",
+    "./integrations/adapters/*": "./integrations/adapters/*"
   },
   "repository": {
     "type": "git",
@@ -27,16 +29,19 @@
     "CHANGELOG.md",
     "LICENSE",
     "docs/recipes.md",
-    "port-reclaim.schema.json"
+    "port-reclaim.schema.json",
+    "report.schema.json",
+    "integrations"
   ],
   "bin": {
     "port-reclaim": "dist/src/cli.js"
   },
   "scripts": {
     "build": "tsc",
-    "test": "npm run build && node --test dist/tests/process.test.js dist/tests/args.test.js dist/tests/config.test.js dist/tests/style.test.js dist/tests/cli.test.js dist/tests/integration.test.js dist/tests/reclaim.test.js",
+    "test": "npm run build && node --test dist/tests/process.test.js dist/tests/args.test.js dist/tests/config.test.js dist/tests/style.test.js dist/tests/cli.test.js dist/tests/integration.test.js dist/tests/reclaim.test.js dist/tests/wave1.test.js dist/tests/wave2.test.js dist/tests/wave3.test.js dist/tests/wave4.test.js dist/tests/wave5.test.js dist/tests/hardening.test.js",
     "prepublishOnly": "npm test",
-    "prepack": "npm run build"
+    "prepack": "npm run build",
+    "bench": "node scripts/bench.mjs"
   },
   "keywords": [
     "cli",
