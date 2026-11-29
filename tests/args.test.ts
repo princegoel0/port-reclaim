@@ -10,7 +10,7 @@ test("parses multiple ports and deduplicates", () => {
 
 test("parses flags", () => {
   assert.deepEqual(parseArgs(["-l", "--yes"]), { ...EMPTY, yes: true, list: true });
-  assert.deepEqual(parseArgs(["--list", "-y", "-f"]), { ...EMPTY, yes: true, list: true });
+  assert.deepEqual(parseArgs(["--list", "-y", "-f"]), { ...EMPTY, yes: true, force: true, list: true });
   assert.deepEqual(parseArgs(["--help"]), { ...EMPTY, help: true });
   assert.deepEqual(parseArgs(["-v"]), { ...EMPTY, version: true });
   assert.deepEqual(parseArgs(["--no-color", "3000"]), { ...EMPTY, noColor: true, ports: [3000] });

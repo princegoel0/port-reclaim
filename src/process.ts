@@ -14,7 +14,7 @@ export type PortState = "free" | "occupied" | "unknown";
 export type ProbeResult = PortState | "unsupported";
 
 export interface Selection { protocol?: Protocol; host?: string }
-export interface TerminateOptions { timeoutMs?: number; gracefulOnly?: boolean; expectedIdentity?: string; expectedAgeMs?: number }
+export interface TerminateOptions { timeoutMs?: number; gracefulOnly?: boolean; expectedIdentity?: string; expectedAgeMs?: number; signal?: AbortSignal }
 export interface ParentProcess { pid: number; name: string }
 export interface DockerContainer { id: string; name: string; service?: string; project?: string; port: number; protocol: Protocol; host: string }
 
@@ -39,8 +39,22 @@ export interface HostListener {
   kind: "windows";
 }
 
+export interface ProviderCapability {
+  name: string;
+  available: boolean;
+  detail?: string;
+}
+
+export interface DiscoveryProvider {
+  name: string;
+  supportsPlatform(platform: NodeJS.Platform): boolean;
+  discoverListeners(): Promise<ListenerRow[]>;
+  checkCapability(): Promise<ProviderCapability>;
+}
+
 export interface ProcessRunner {
   discover(port: number, selection?: Selection): Promise<PortProcess[]>;
+  discoverMany?(ports: number[], selection?: Selection): Promise<Map<number, PortProcess[]>>;
   discoverListening(match: RegExp, selection?: Selection): Promise<PortProcess[]>;
   terminate(pid: number, options?: TerminateOptions): Promise<void>;
   identity?(pid: number): Promise<string | undefined>;
@@ -295,10 +309,50 @@ function windowsNamesScript(pids: number[]): string {
   return [`$pids = @(${pids.join(",")})`, windowsNameLoop("")].join("; ");
 }
 
+export function parseSsListeners(output: string): ListenerRow[] {
+  const rows: ListenerRow[] = [];
+  const seen = new Set<string>();
+  for (const rawLine of output.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line) continue;
+    const cols = line.split(/\s+/);
+    const netid = cols[0]?.toLowerCase();
+    if (netid !== "tcp" && netid !== "udp") continue;
+    const state = cols[1]?.toUpperCase();
+    if (netid === "tcp" && state !== "LISTEN") continue;
+    const local = cols[4];
+    if (!local) continue;
+    const lastColon = local.lastIndexOf(":");
+    if (lastColon <= 0) continue;
+    const port = Number(local.slice(lastColon + 1));
+    if (!Number.isInteger(port) || port <= 0 || port > 65535) continue;
+    const rawAddr = local.slice(0, lastColon).replace(/^\[|\]$/g, "").split("%")[0];
+    const pidMatches = [...line.matchAll(/pid=(\d+)/g)];
+    if (!pidMatches.length) continue;
+    for (const match of pidMatches) {
+      const pid = Number(match[1]);
+      if (!Number.isInteger(pid) || pid <= 0) continue;
+      const key = `${pid}:${port}:${netid}:${rawAddr}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      rows.push({ pid, port, protocol: netid, ...(rawAddr ? { address: rawAddr } : {}) });
+    }
+  }
+  return rows;
+}
+
 async function listUnixSockets(): Promise<ListenerRow[]> {
-  const tcp = await run("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fptn"]);
-  const udp = await run("lsof", ["-nP", "-iUDP", "-Fptn"]);
-  return [...parseUnixLsofListeners(tcp, "tcp"), ...parseUnixLsofListeners(udp, "udp")];
+  try {
+    const tcp = await run("lsof", ["-nP", "-iTCP", "-sTCP:LISTEN", "-Fptn"]);
+    const udp = await run("lsof", ["-nP", "-iUDP", "-Fptn"]);
+    return [...parseUnixLsofListeners(tcp, "tcp"), ...parseUnixLsofListeners(udp, "udp")];
+  } catch (error) {
+    if (process.platform === "linux" && (error as Error).message.includes("'lsof' was not found")) {
+      const ssOutput = await run("ss", ["-H", "-tulnp"]);
+      return parseSsListeners(ssOutput);
+    }
+    throw error;
+  }
 }
 
 export function socketMatches(socket: ListenerRow, selection: Selection = {}): boolean {
@@ -628,6 +682,25 @@ export function createProcessRunner(): ProcessRunner {
       const rows = await socketTable();
       const pids = [...new Set(rows.filter((row) => row.port === port && socketMatches(row, selection)).map((row) => row.pid))];
       return describeSockets(rows, pids);
+    },
+    async discoverMany(ports, selection = {}) {
+      const rows = await socketTable();
+      const portSet = new Set(ports);
+      const pids = [...new Set(rows.filter((row) => portSet.has(row.port) && socketMatches(row, selection)).map((row) => row.pid))];
+      const processes = await describeSockets(rows, pids);
+      const byPort = new Map<number, PortProcess[]>();
+      for (const port of portSet) byPort.set(port, []);
+      for (const proc of processes) {
+        for (const port of portSet) {
+          // When a provider reports sockets, honour the selection against them; falling back to the
+          // bare port list would file an owner under a port whose protocol or address was excluded.
+          const matches = proc.sockets?.length
+            ? proc.sockets.some((s) => s.port === port && socketMatches(s, selection))
+            : (proc.ports?.includes(port) ?? false);
+          if (matches) byPort.get(port)!.push(proc);
+        }
+      }
+      return byPort;
     },
     discoverListening,
     async terminate(pid, options = {}) {
