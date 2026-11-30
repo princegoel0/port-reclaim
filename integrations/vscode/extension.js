@@ -33,6 +33,12 @@ function askPort(prompt) {
 function activate(context) {
   const vscode = require("vscode");
   const output = vscode.window.createOutputChannel("Port Reclaim");
+  const status = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 100);
+  status.command = "portReclaim.inspectAll";
+  status.text = "$(radio-tower) Port Reclaim";
+  status.tooltip = "Open local listener inspection";
+  status.show();
+  context.subscriptions.push(status);
 
   const show = (label, payload) => {
     output.clear();
