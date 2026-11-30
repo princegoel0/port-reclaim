@@ -5,6 +5,54 @@ All notable changes to `port-reclaim` are documented here. The format follows
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html) while treating `0.x` minor
 bumps as potentially breaking for the programmatic API.
 
+## [0.8.0] - 2026-11-30
+
+### Added
+
+- Endpoint declarations now constrain discovery and probes per port, with per-service ownership,
+  field-by-field CLI overrides, and a fail-closed error for ambiguous declarations.
+- `run` supports opt-in TCP/HTTP readiness, cancellation, signal forwarding, readiness status, and
+  the child's exit status. `run --dry-run` previews the reclaim and command without acting.
+- Static `init` discovery now covers Next.js, Angular, Java, Gradle, Go, Vite, package scripts,
+  short Compose mappings, and literal environment port keys (including `export` and inline comments),
+  without executing project code.
+- Catalog and lint support for shared service metadata and conflicting endpoints.
+- Service/profile completion uses the active workspace, profile, and Git worktree context.
+- Support bundles and conflict history recursively redact paths, quoted credentials, auth headers,
+  URL passwords, and token-shaped values, and report which replacements actually happened.
+- VS Code status-bar launcher, read-only listener inspection, and SEA config preparation.
+- Benchmark coverage for 1/10/50-port datasets with first/warm in-process timings.
+- `--check --dry-run` is a non-mutating preflight that exits 1 when any selected port is not free.
+- JSON mode emits structured error documents for argument and configuration failures.
+
+### Changed
+
+- Endpoint objects are no longer metadata-only.
+- Explicit CLI `--host` and `--protocol` override the corresponding endpoint field independently;
+  a complete CLI selection overrides both.
+- Multiple distinct endpoint declarations for one port are refused unless both CLI fields select
+  one, rather than silently broadening discovery to every protocol and address.
+- `run --json` is rejected because the child inherits stdout; `run --dry-run --json` is supported.
+- Process-wide ignored-port protection remains selection-free and unchanged.
+- The Next.js preflight no longer waits before Next has started; readiness belongs to
+  `port-reclaim run --wait-ready` or the Vite plugin's post-`listening` hook.
+
+### Fixed
+
+- Partial CLI overrides no longer discard the other endpoint constraint, and revalidation,
+  verification, prefetch, and dry-run all use the same effective selection.
+- Service endpoint declarations no longer leak into other services, survive overridden definitions,
+  or get copied to every same-port service during migration.
+- Readiness is probed while the child starts, is cancelled when the child exits, and a timeout or
+  abort stops the child instead of being reported only after it has already exited.
+- `run --dry-run` no longer terminates a process or launches the command, and incompatible `run`
+  flags are rejected before any action.
+- Framework and Go discovery no longer depend on a Vite config being present; commented ports and
+  unresolved-only suggestions are handled explicitly.
+- The Vite adapter starts readiness after the server listens, and the benchmark allocates its free
+  ports instead of assuming hard-coded ranges are unused.
+- A manual release backfill can no longer steal the Latest badge from a newer semver tag.
+
 ## [0.7.0] - 2026-11-29
 
 ### Added
@@ -279,6 +327,7 @@ bumps as potentially breaking for the programmatic API.
   belongs to the current project and after confirmation otherwise. Cross-platform for macOS,
   Linux, and Windows.
 
+[0.8.0]: https://github.com/princegoel0/port-reclaim/compare/v0.7.0...v0.8.0
 [0.7.0]: https://github.com/princegoel0/port-reclaim/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/princegoel0/port-reclaim/compare/v0.5.0...v0.6.0
 [0.5.0]: https://github.com/princegoel0/port-reclaim/compare/v0.4.1...v0.5.0

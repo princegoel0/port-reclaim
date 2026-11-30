@@ -1,9 +1,9 @@
 # PRD: Smart Port Reclaimer (`port-reclaim`)
 
-## Current release: 0.7.0
+## Current release: 0.8.0
 
 The specification below records the original design and measurements through
-0.5.0. The 0.6.0 and 0.7.0 behaviour in README.md and CHANGELOG.md supersedes it where noted:
+0.5.0. The 0.6.0 through 0.8.0 behaviour in README.md and CHANGELOG.md supersedes it where noted:
 
 - Reclaim and the high-level library API share policy, protection, and verification.
   Every discovered process carries a stable start identity, revalidated immediately before
@@ -31,6 +31,18 @@ The specification below records the original design and measurements through
 - `--force` is scoped to `init` and no longer aliases `--yes`, so it can never authorise a kill.
 - Read-only diagnosis widens with `inspect --all`, `explain --error-text`, `doctor --watch`,
   `doctor --environment`, and a redacted `doctor --bundle`.
+- Endpoint declarations (`{port, host?, protocol?, label?}`) now constrain discovery and probes;
+  explicit `--host`/`--protocol` values override them, while process-wide protection still covers
+  every socket a PID owns.
+- `run` can wait for TCP/HTTP readiness, forwards termination signals, propagates the child's exit
+  status, and supports cancellation without disguising a failed launch as success.
+- `init` discovers ports statically from Next.js, Angular, Java, Gradle, Go, Vite, package scripts,
+  Compose and literal environment keys without executing project code.
+- Support bundles redact secret-shaped values as well as paths, and shell completion includes
+  services and profiles from the active configuration.
+- `--check --dry-run` is a non-mutating preflight: it reports the plan and exits 1 when any selected
+  port is not free. JSON mode emits a structured error document instead of plain-text usage on
+  configuration and argument failures.
 - Version 0.3 performance measurements below are historical, not 0.6 benchmarks.
   Complete socket ownership, post-prompt revalidation, and release verification
   deliberately add work. Metadata remains batched across selected PIDs.

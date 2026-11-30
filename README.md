@@ -90,8 +90,8 @@ The tool does not reserve ports for the application started next.
 | Flag | Meaning |
 | --- | --- |
 | `-l`, `--list` | Read-only listener report. |
-| `-j`, `--json` | Machine-readable inspection; never terminates anything. |
-| `--check` | Read-only; exit 1 unless every selected port is verified free. Combines with `--json`. |
+| `-j`, `--json` | Machine-readable inspection and structured error documents; never terminates anything. |
+| `--check` | Read-only; exit 1 unless every selected port is verified free. Combines with `--json` and `--dry-run`. |
 | `--dry-run` | Show what a reclaim would do — reclaim, confirm, or refuse — without signalling or prompting. |
 | `-y`, `--yes` | Skip prompts, but never override refusals or ignored ports. |
 | `--confirm` | Ask even for same-directory processes; incompatible with `--yes`. |
@@ -109,6 +109,10 @@ The tool does not reserve ports for the application started next.
 | `--watch`, `--duration`, `--ndjson` | With `doctor`, follow state changes over a window, optionally as NDJSON. |
 | `--bundle FILE` | With `doctor`, write a redacted support bundle for sharing. |
 | `--record-history` | Append redacted conflict entries to `.port-reclaim-history.json`. |
+| `--wait-ready` | With `run`, wait for one launched TCP/HTTP endpoint to become ready. |
+| `--wait-protocol tcp\|http` | Readiness probe protocol. |
+| `--wait-path PATH` | HTTP readiness path. |
+| `--wait-timeout MS` | Readiness timeout in milliseconds. |
 | `--no-color` | Disable ANSI colours. Also honors `NO_COLOR` and `FORCE_COLOR`. |
 | `-h`, `--help` | Show usage. |
 | `-v`, `--version` | Show version. |
@@ -123,7 +127,7 @@ The tool does not reserve ports for the application started next.
 | `inspect --all` | Every listening process on the machine, with protection annotations. |
 | `explain --error-text TEXT` | Turn an `EADDRINUSE` message or local URL into a port selection. |
 | `suggest-port [--start-port N]` | Propose a free port, skipping protected ones. Never reserves it. |
-| `run --port N -- COMMAND` | Reclaim the port, then start the command in the same invocation. |
+| `run --port N -- COMMAND` | Reclaim the port, then start the command. `--dry-run` previews; `--wait-ready` probes after launch. |
 | `history [list\|summary\|clear]` | Inspect or clear the opt-in redacted conflict history. |
 | `completion bash\|zsh\|fish\|powershell` | Print shell completion for the accepted surface. |
 
@@ -188,6 +192,29 @@ For any language, create `port-reclaim.config.json` in the current directory:
   }
 }
 ```
+
+### Endpoint declarations
+
+A port entry can be an object that constrains which listener is selected:
+
+```json
+{
+  "ports": [
+    { "port": 3000, "protocol": "tcp", "host": "127.0.0.1", "label": "web" },
+    8000
+  ],
+  "services": {
+    "web": [{ "port": 5173, "protocol": "tcp", "label": "vite" }]
+  }
+}
+```
+
+Endpoint declarations apply to discovery, dry-run, revalidation, and release verification.
+`--host` and `--protocol` override their corresponding fields independently; supplying both
+selects that exact endpoint. If one port has multiple distinct declarations, the command refuses
+to guess and asks for both CLI fields — ambiguity never broadens into wildcard discovery.
+Service endpoints stay with their service, and ignored-port protection still covers every socket
+a process owns, not only the selected endpoint.
 
 The same object can live under `"port-reclaim"` in `package.json`. The standalone
 file is applied after the package key. A nonempty `ports` list overrides earlier
@@ -289,8 +316,11 @@ export default { plugins: [portReclaimVitePlugin({ port: 5173, sameProjectOnly: 
 ```
 
 `nextjs-preflight.mjs` and `python-preflight.py` do the same for a Next dev server and a
-Uvicorn start. Every adapter plans before it acts and only reclaims same-directory
-processes, so a framework start never terminates an unrelated service.
+Uvicorn start. Every adapter plans before it acts and only reclaims same-directory processes,
+so a framework start never terminates an unrelated service. The Vite adapter's optional
+readiness probe starts from the server's `listening` event. The Next script is a preflight and
+intentionally does not wait before Next has started; use `port-reclaim run --wait-ready` when
+readiness belongs to the launch.
 
 `integrations/vscode/` is an extension scaffold offering read-only inspect, a dry-run plan,
 and an explicitly confirmed reclaim. It is a scaffold: it still needs packaging with `vsce`
@@ -303,6 +333,13 @@ current directory. An entry keeps the port, state, reason code, owner name, and 
 reduced to `<CWD>`, `<HOME>` or `<EXTERNAL>`; command lines and environment variables are
 never written. The file is opt-in, capped at 200 entries, and belongs in `.gitignore`.
 `port-reclaim history list|summary|clear` reads and removes it.
+
+## Support bundles
+
+`port-reclaim doctor 3000 --bundle report.json` writes a shareable diagnostic document. Every
+emitted string is sanitized recursively: project and home paths become `<CWD>`/`<HOME>`, other
+absolute paths become `<EXTERNAL>`, and credential-shaped values become `<REDACTED>`. The bundle
+records which replacements actually happened; it never includes an environment-variable object.
 
 ## Programmatic use
 
@@ -354,6 +391,19 @@ available start identity has only one-second resolution. Prefer `reclaimPorts` f
 accept an optional `{ protocol, host }`; `parent(pid)` and `containers(port)` are
 optional diagnostic methods. Types are exported with the package; a TypeScript consumer also
 needs `@types/node`, because the declarations reference Node's own types.
+
+## Upgrading from 0.7
+
+- Endpoint objects are now selection constraints, not metadata. Multiple distinct declarations for
+  one port require both `--host` and `--protocol`; the tool will not guess or broaden the selection.
+- `run --json` is supported only with `--dry-run`, because a launched child inherits stdout.
+  Readiness now runs while the child starts and stops the child on timeout or cancellation.
+- The Next.js preflight no longer waits before Next has started. Use `run --wait-ready` for launch
+  readiness; the Vite adapter probes after its `listening` event.
+- Support bundles and conflict history redact nested strings and credential-shaped values, not only
+  top-level paths.
+- `--check --dry-run` now exits 1 for any selected port that is not currently free, making it a real
+  non-mutating CI preflight.
 
 ## Upgrading from 0.6
 
