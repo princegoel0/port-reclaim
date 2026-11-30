@@ -8,14 +8,23 @@ import path from "node:path";
 import {
   buildSupportBundle,
   createProcessRunner,
+  discoverProjectServices,
   generateCompletion,
   inspectPorts,
   loadConfig,
   migrateConfig,
   planReclaim,
   redactPath,
+  redactSecrets,
+  redactText,
+  resolveEndpointSelection,
+  extractFrameworkPorts,
   reclaimPorts,
   ReclaimCancelledError,
+  runWithPort,
+  socketMatches,
+  appendConflictHistory,
+  readConflictHistory,
   type PortProcess,
   type ProcessRunner,
 } from "../src/index.js";
@@ -142,7 +151,8 @@ test("config migrate preserves endpoint declarations instead of flattening them"
     const reloaded = await loadConfig(dir);
     assert.deepEqual(reloaded.ports, [3000]);
     assert.deepEqual(reloaded.services?.web, [8000]);
-    assert.deepEqual(reloaded.endpoints?.map((endpoint) => endpoint.port).sort((a, b) => a - b), [3000, 8000]);
+    assert.deepEqual(reloaded.endpoints?.map((endpoint) => endpoint.port), [3000]);
+    assert.deepEqual(reloaded.serviceEndpoints?.web, [{ port: 8000, protocol: "udp" }]);
   });
 });
 
@@ -156,7 +166,8 @@ test("merged configuration keeps endpoint declarations from both files", async (
       ports: [{ port: 3000, host: "127.0.0.1" }],
     }));
     const config = await loadConfig(dir);
-    assert.deepEqual(config.endpoints?.map((endpoint) => endpoint.port).sort((a, b) => a - b), [3000, 8000]);
+    assert.deepEqual(config.endpoints?.map((endpoint) => endpoint.port), [3000]);
+    assert.deepEqual(config.serviceEndpoints?.web, [{ port: 8000, protocol: "tcp" }]);
   });
 });
 
@@ -250,4 +261,196 @@ test("batched discovery applies the selection the same way per-port discovery do
   } finally {
     server.close();
   }
+});
+
+test("v0.8 endpoint declarations resolve safely and refuse ambiguity", () => {
+  assert.deepEqual(
+    resolveEndpointSelection(3000, [
+      { port: 3000, protocol: "tcp", host: "127.0.0.1", label: "web" },
+    ]),
+    { protocol: "tcp", host: "127.0.0.1" },
+  );
+  assert.deepEqual(
+    resolveEndpointSelection(3000, [{ port: 3000, protocol: "tcp", host: "127.0.0.1" }], { protocol: "tcp" }),
+    { protocol: "tcp", host: "127.0.0.1" },
+  );
+  assert.deepEqual(
+    resolveEndpointSelection(3000, [{ port: 3000, protocol: "tcp", host: "127.0.0.1" }], { host: "::1" }),
+    { protocol: "tcp", host: "::1" },
+  );
+  assert.throws(
+    () => resolveEndpointSelection(3000, [
+      { port: 3000, protocol: "tcp", host: "127.0.0.1" },
+      { port: 3000, protocol: "udp", host: "127.0.0.1" },
+    ]),
+    /multiple endpoint declarations/,
+  );
+  assert.deepEqual(
+    resolveEndpointSelection(3000, [
+      { port: 3000, protocol: "tcp", host: "127.0.0.1" },
+      { port: 3000, protocol: "udp", host: "127.0.0.1" },
+    ], { protocol: "udp", host: "127.0.0.1" }),
+    { protocol: "udp", host: "127.0.0.1" },
+  );
+});
+
+test("v0.8 init discovery recognizes framework port declarations", () => {
+  const suggestions = extractFrameworkPorts([
+    { name: "next", text: "export default { async rewrites() { return []; }, port: 3001 }" },
+    { name: "java", text: "server.port=8080" },
+    { name: "angular", text: '"serve": { "options": { "port": 4200 } }' },
+  ]);
+  assert.ok(suggestions.some((item) => item.name === "next" && item.ports.includes(3001)));
+  assert.ok(suggestions.some((item) => item.name === "java" && item.ports.includes(8080)));
+  assert.ok(suggestions.some((item) => item.name === "angular" && item.ports.includes(4200)));
+});
+
+test("v0.8 support bundle redacts credential-shaped text", () => {
+  assert.match(redactSecrets("token=abc123 password: hunter2"), /<REDACTED>/);
+  assert.equal(redactSecrets("Port 3000 is free"), "Port 3000 is free");
+});
+
+async function freePort(): Promise<number> {
+  const server = net.createServer();
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as net.AddressInfo).port;
+  await new Promise<void>((resolve) => server.close(() => resolve()));
+  return port;
+}
+
+test("--check --dry-run is a preflight that fails for occupied ports", async () => {
+  const output = capture();
+  try {
+    const occupied = makeRunner({ discover: async () => [owner(42, "node", process.cwd(), [3000])] });
+    assert.equal(await main(["3000", "--check", "--dry-run", "--json"], occupied), 1);
+    assert.equal(JSON.parse(output.log.join("")).ports[0].action, "would-reclaim");
+    output.log.length = 0;
+    assert.equal(await main(["3001", "--check", "--dry-run", "--json"], makeRunner()), 0);
+    assert.equal(JSON.parse(output.log.join("")).ports[0].action, "no-action");
+  } finally {
+    output.restore();
+  }
+});
+
+test("--json emits structured documents for argument and configuration failures", async () => {
+  const output = capture();
+  try {
+    assert.equal(await main(["nope", "--json"], makeRunner()), 2);
+    assert.equal(JSON.parse(output.log.join("")).schemaVersion, 1);
+    output.log.length = 0;
+    await inDir(async () => {
+      await writeFile(path.join(process.cwd(), ".reclaimignore"), "notaport\n");
+      assert.equal(await main(["3000", "--json"], makeRunner()), 2);
+      assert.match(JSON.parse(output.log.join("")).error, /invalid port/);
+    });
+  } finally {
+    output.restore();
+  }
+});
+
+test("run --dry-run never terminates or launches, and run --json is rejected", async () => {
+  const terminated: number[] = [];
+  const runner = makeRunner({
+    discover: async () => [owner(42, "node", process.cwd(), [3000])],
+    terminate: async (pid) => { terminated.push(pid); },
+  });
+  const output = capture();
+  try {
+    assert.equal(await main(["run", "--port", "3000", "--dry-run", "--json", "--", "node", "-e", "process.exit(0)"], runner), 0);
+    assert.deepEqual(terminated, []);
+    assert.equal(JSON.parse(output.log.join("")).command[0], "node");
+    assert.equal(await main(["run", "--port", "3000", "--json", "--", "node", "-e", "process.exit(0)"], runner), 2);
+    assert.deepEqual(terminated, []);
+  } finally {
+    output.restore();
+  }
+});
+
+test("run waits for readiness while the child is running and preserves its exit status", async () => {
+  const port = await freePort();
+  const script = `require("http").createServer((req, res) => res.end("ok")).listen(${port}, "127.0.0.1", () => setTimeout(() => process.exit(0), 400));`;
+  const ready = await runWithPort([port], [process.execPath, "-e", script], { wait: { port, protocol: "http", timeoutMs: 2000 } }, makeRunner());
+  assert.equal(ready.readiness?.ready, true);
+  assert.equal(ready.exitCode, 0);
+
+  const failed = await runWithPort([port], [process.execPath, "-e", "process.exit(7)"], {}, makeRunner());
+  assert.equal(failed.exitCode, 7);
+});
+
+test("run stops a child that never becomes ready", async () => {
+  const port = await freePort();
+  const result = await runWithPort([port], [process.execPath, "-e", "setInterval(() => {}, 1000)"], { wait: { port, protocol: "tcp", timeoutMs: 300 } }, makeRunner());
+  assert.equal(result.readiness?.ready, false);
+  assert.equal(result.exitCode, 1);
+});
+
+test("endpoint selection survives high-level inspection and partial CLI overrides", async () => {
+  await inDir(async (dir) => {
+    await writeFile(path.join(dir, "port-reclaim.config.json"), JSON.stringify({
+      ports: [{ port: 3000, protocol: "tcp", host: "127.0.0.1" }],
+    }));
+    const udp = owner(42, "node", dir, [3000]);
+    udp.sockets![0].protocol = "udp";
+    const seen: Array<{ protocol?: string; host?: string }> = [];
+    const runner = makeRunner({
+      discover: async (_port, selection) => {
+        seen.push(selection ?? {});
+        return udp.sockets!.some((socket) => socketMatches(socket, selection ?? {})) ? [udp] : [];
+      },
+    });
+    const [report] = await inspectPorts([3000], { cwd: dir }, runner);
+    assert.equal(report.state, "free");
+    assert.equal(seen[0].protocol, "tcp");
+    assert.equal(seen[0].host, "127.0.0.1");
+    await inspectPorts([3000], { cwd: dir, protocol: "tcp" }, runner);
+    assert.equal(seen.at(-1)?.protocol, "tcp");
+    assert.equal(seen.at(-1)?.host, "127.0.0.1");
+  });
+});
+
+test("ambiguous endpoint declarations fail closed instead of broadening discovery", async () => {
+  await inDir(async (dir) => {
+    await writeFile(path.join(dir, "port-reclaim.config.json"), JSON.stringify({
+      ports: [{ port: 3000, protocol: "tcp" }, { port: 3000, protocol: "udp" }],
+    }));
+    await assert.rejects(inspectPorts([3000], { cwd: dir }, makeRunner()), /multiple endpoint declarations/);
+    const [report] = await inspectPorts([3000], { cwd: dir, protocol: "udp", host: "127.0.0.1" }, makeRunner());
+    assert.equal(report.state, "free");
+  });
+});
+
+test("init discovers framework ports without requiring a Vite config", async () => {
+  await inDir(async (dir) => {
+    await writeFile(path.join(dir, "next.config.js"), "module.exports = { port: 3001 };");
+    await writeFile(path.join(dir, "main.go"), "package main\nfunc main() { port := 8080 }");
+    const proposal = await discoverProjectServices(dir);
+    assert.ok(proposal.suggestions.some((item) => item.name === "next" && item.ports.includes(3001)));
+    assert.ok(proposal.suggestions.some((item) => item.name === "go" && item.ports.includes(8080)));
+  });
+});
+
+test("bundle and history redaction cover nested strings, auth headers and URL credentials", async () => {
+  const secretText = '{"password":"secret value"} Bearer abcdef123456 https://user:pass@example.com AKIAABCDEFGHIJKLMNOP';
+  const redacted = redactSecrets(secretText);
+  assert.equal(redacted.includes("secret value"), false);
+  assert.equal(redacted.includes("abcdef123456"), false);
+  assert.equal(redacted.includes("pass@"), false);
+  assert.equal(redacted.includes("AKIAABCDEFGHIJKLMNOP"), false);
+  assert.equal(redactText("failed at C:\\srv\\acme\\app", process.cwd())?.includes("acme"), false);
+
+  const runner = makeRunner({
+    discover: async () => [{
+      ...owner(43, "python", process.cwd(), [3000]),
+      parent: { pid: 10, name: "token=abcdefghijk" },
+    }],
+  });
+  const bundle = await buildSupportBundle([3000], { cwd: process.cwd() }, runner);
+  assert.equal(JSON.stringify(bundle).includes("abcdefghijk"), false);
+  assert.equal(bundle.redaction.secretsRedacted, true);
+
+  await inDir(async (dir) => {
+    await appendConflictHistory(dir, [{ timestamp: new Date().toISOString(), port: 3000, state: "occupied", ownerName: "token=abcdefghijk" }]);
+    const entries = await readConflictHistory(dir);
+    assert.equal(entries[0].ownerName, "token=<REDACTED>");
+  });
 });

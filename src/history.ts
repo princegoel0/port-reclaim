@@ -1,6 +1,6 @@
 import { readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { redactPath } from "./diagnostics.js";
+import { redactSecrets, redactText } from "./diagnostics.js";
 import type { ReasonCode } from "./policy.js";
 
 export interface ConflictHistoryEntry {
@@ -45,7 +45,8 @@ export async function appendConflictHistory(
   const existing = await readConflictHistory(cwd, customPath);
   const redacted = entries.map((e) => ({
     ...e,
-    ...(e.cwd ? { cwd: redactPath(e.cwd, cwd) } : {}),
+    ...(e.cwd ? { cwd: redactText(e.cwd, cwd) } : {}),
+    ...(e.ownerName ? { ownerName: redactSecrets(e.ownerName) } : {}),
   }));
   const combined = [...existing, ...redacted].slice(-MAX_HISTORY_ENTRIES);
   await writeFile(file, `${JSON.stringify(combined, null, 2)}\n`, "utf8");

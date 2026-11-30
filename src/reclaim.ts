@@ -1,5 +1,5 @@
 import { isIP } from "node:net";
-import { loadConfig } from "./config.js";
+import { loadConfig, resolveEndpointSelection, type EndpointTarget } from "./config.js";
 import { createProcessRunner, socketMatches, type DockerContainer, type HostListener, type PortProcess, type ProcessRunner, type Selection, type TerminateOptions } from "./process.js";
 import {
   abortableDelay,
@@ -25,6 +25,7 @@ export interface InspectOptions extends Selection {
   workspace?: string;
   profile?: string;
   worktreeKey?: string;
+  endpoints?: EndpointTarget[];
   ignore?: number[];
   doctor?: boolean;
   docker?: boolean;
@@ -97,6 +98,37 @@ function validate(ports: number[], options: InspectOptions): void {
   if (options.host !== undefined && !isIP(options.host)) throw new Error("host must be an IPv4 or IPv6 address.");
 }
 
+function selectionsFor(ports: number[], options: InspectOptions, endpoints: EndpointTarget[] | undefined): Map<number, Selection> {
+  return new Map(ports.map((port) => [port, resolveEndpointSelection(port, endpoints, options)]));
+}
+
+function withSelection(options: InspectOptions, selection: Selection): InspectOptions {
+  return { ...options, protocol: selection.protocol, host: selection.host };
+}
+
+async function prefetchPorts(
+  ports: number[],
+  selections: Map<number, Selection>,
+  options: InspectOptions,
+  runner: ProcessRunner,
+): Promise<Map<number, PortProcess[]> | undefined> {
+  if (!runner.discoverMany) return undefined;
+  const groups = new Map<string, { ports: number[]; selection: Selection }>();
+  for (const port of ports) {
+    const selection = selections.get(port) ?? {};
+    const key = `${selection.protocol ?? ""}|${selection.host ?? ""}`;
+    const group = groups.get(key) ?? { ports: [], selection };
+    group.ports.push(port);
+    groups.set(key, group);
+  }
+  const prefetched = new Map<number, PortProcess[]>();
+  for (const group of groups.values()) {
+    const found = await runner.discoverMany(group.ports, group.selection);
+    for (const port of group.ports) prefetched.set(port, found.get(port) ?? []);
+  }
+  return prefetched;
+}
+
 async function observedReasonCode(state: ObservedState, processes: PortProcess[], cwd: string): Promise<ReasonCode> {
   switch (state) {
     case "free": return "PORT_FREE";
@@ -116,20 +148,22 @@ async function observedReasonCode(state: ObservedState, processes: PortProcess[]
 async function inspect(
   port: number,
   options: InspectOptions,
+  selection: Selection,
   ignored: Set<number>,
   runner: ProcessRunner,
   prefetched?: Map<number, PortProcess[]>,
   parentCache?: Map<number, Promise<import("./process.js").ParentProcess | undefined>>,
 ): Promise<PortReport> {
+  const selected = withSelection(options, selection);
   const isProtected = ignored.has(port);
-  const processes = prefetched?.get(port) ?? await runner.discover(port, options);
+  const processes = prefetched?.get(port) ?? await runner.discover(port, selected);
   let observedState: ObservedState = "occupied";
   let host: HostListener | null = null;
   if (!processes.length) {
-    const probe = await runner.probe(port, options);
+    const probe = await runner.probe(port, selected);
     observedState = probe === "free" ? "free" : probe === "occupied" ? "invisible" : "unverifiable";
     if (probe === "free") {
-      host = await runner.hostListener(port, options);
+      host = await runner.hostListener(port, selected);
       if (host) observedState = "host-occupied";
     }
   }
@@ -160,7 +194,7 @@ async function inspect(
   if (options.docker) {
     try {
       if (!runner.containers) throw new Error("Docker diagnostics are unavailable in this runner.");
-      report.containers = await runner.containers(port, options);
+      report.containers = await runner.containers(port, selected);
     } catch (error) { report.warnings = [(error as Error).message]; }
   }
   return report;
@@ -175,11 +209,12 @@ export async function inspectPorts(ports: number[], options: InspectOptions = {}
   const config = await loadConfig(options.cwd ?? process.cwd(), options.workspace, options.profile, options.worktreeKey);
   const ignored = new Set([...config.ignore, ...(options.ignore ?? [])]);
   emitEvent(options.onEvent, { type: "discovery-started", ports: uniquePorts, timestamp: nowIso() });
-  const prefetched = runner.discoverMany ? await runner.discoverMany(uniquePorts, options) : undefined;
+  const selections = selectionsFor(uniquePorts, options, options.endpoints ?? config.endpoints);
+  const prefetched = await prefetchPorts(uniquePorts, selections, options, runner);
   const parentCache = new Map<number, Promise<import("./process.js").ParentProcess | undefined>>();
   for (const port of uniquePorts) {
     checkAborted(options.signal, "discovery", results, options.onEvent);
-    results.push(await inspect(port, options, ignored, runner, prefetched, parentCache));
+    results.push(await inspect(port, options, selections.get(port) ?? {}, ignored, runner, prefetched, parentCache));
   }
   emitEvent(options.onEvent, { type: "discovery-completed", ports: uniquePorts, timestamp: nowIso() });
   return results;
@@ -218,12 +253,13 @@ export async function planReclaim(ports: number[], options: PlanOptions = {}, ru
   const observedAt = nowIso();
 
   emitEvent(options.onEvent, { type: "discovery-started", ports: uniquePorts, timestamp: nowIso() });
-  const prefetched = runner.discoverMany ? await runner.discoverMany(uniquePorts, options) : undefined;
+  const selections = selectionsFor(uniquePorts, options, options.endpoints ?? config.endpoints);
+  const prefetched = await prefetchPorts(uniquePorts, selections, options, runner);
   const parentCache = new Map<number, Promise<import("./process.js").ParentProcess | undefined>>();
   const reports: PortReport[] = [];
   for (const port of uniquePorts) {
     checkAborted(options.signal, "discovery", reports, options.onEvent);
-    reports.push(await inspect(port, options, ignored, runner, prefetched, parentCache));
+    reports.push(await inspect(port, options, selections.get(port) ?? {}, ignored, runner, prefetched, parentCache));
   }
   emitEvent(options.onEvent, { type: "discovery-completed", ports: uniquePorts, timestamp: nowIso() });
 
@@ -341,23 +377,25 @@ export async function planReclaim(ports: number[], options: PlanOptions = {}, ru
   };
 }
 
-async function refreshOwners(report: PortReport, options: ReclaimOptions, runner: ProcessRunner): Promise<void> {
-  report.processes = await runner.discover(report.port, options);
-  if (report.processes.length === 0 && await runner.probe(report.port, options) === "free") {
-    report.host = await runner.hostListener(report.port, options);
+async function refreshOwners(report: PortReport, options: ReclaimOptions, selection: Selection, runner: ProcessRunner): Promise<void> {
+  const selected = withSelection(options, selection);
+  report.processes = await runner.discover(report.port, selected);
+  if (report.processes.length === 0 && await runner.probe(report.port, selected) === "free") {
+    report.host = await runner.hostListener(report.port, selected);
   }
 }
 
-async function verify(report: PortReport, options: ReclaimOptions, runner: ProcessRunner): Promise<void> {
+async function verify(report: PortReport, options: ReclaimOptions, selection: Selection, runner: ProcessRunner): Promise<void> {
+  const selected = withSelection(options, selection);
   emitEvent(options.onEvent, { type: "verification-started", port: report.port, timestamp: nowIso() });
   const deadline = Date.now() + (options.timeoutMs ?? 2000);
   let freeSince: number | undefined;
   // Check known address-specific bindings as well as wildcard/default probes.
   // A wildcard bind alone can succeed alongside a specific listener on Windows.
-  const endpoints = report.processes.flatMap((entry) => entry.sockets ?? []).filter((socket) => socket.port === report.port && socketMatches(socket, options) && socket.address && socket.address !== "*");
+  const endpoints = report.processes.flatMap((entry) => entry.sockets ?? []).filter((socket) => socket.port === report.port && socketMatches(socket, selected) && socket.address && socket.address !== "*");
   do {
     if (options.signal?.aborted) throw new ReclaimCancelledError("verification");
-    let state = await runner.probe(report.port, options);
+    let state = await runner.probe(report.port, selected);
     if (state === "free") for (const endpoint of endpoints) {
       state = await runner.probe(report.port, { protocol: endpoint.protocol, host: endpoint.address });
       if (state !== "free") break;
@@ -366,8 +404,8 @@ async function verify(report: PortReport, options: ReclaimOptions, runner: Proce
       freeSince ??= Date.now();
       if (Date.now() - freeSince >= Math.min(150, options.timeoutMs ?? 2000)) {
         // A replacement may bind a different local address than the old owner.
-        if ((await runner.discover(report.port, options)).length) break;
-        const host = await runner.hostListener(report.port, options);
+        if ((await runner.discover(report.port, selected)).length) break;
+        const host = await runner.hostListener(report.port, selected);
         if (host) {
           report.state = "host-occupied";
           report.reasonCode = "HOST_OCCUPIED";
@@ -397,7 +435,7 @@ async function verify(report: PortReport, options: ReclaimOptions, runner: Proce
     if (Date.now() >= deadline) break;
     await abortableDelay(Math.min(50, Math.max(1, deadline - Date.now())), options.signal);
   } while (true);
-  const current = await runner.discover(report.port, options);
+  const current = await runner.discover(report.port, selected);
   const previous = new Set(report.processes.map((entry) => entry.pid));
   const newOwner = current.find((entry) => !previous.has(entry.pid));
   const replacement = previous.size > 0 ? newOwner : undefined;
@@ -432,10 +470,11 @@ export async function reclaimPorts(ports: number[], options: ReclaimOptions = {}
   const ignored = new Set([...config.ignore, ...(options.ignore ?? [])]);
 
   emitEvent(options.onEvent, { type: "discovery-started", ports: uniquePorts, timestamp: nowIso() });
-  const prefetched = runner.discoverMany ? await runner.discoverMany(uniquePorts, options) : undefined;
+  const selections = selectionsFor(uniquePorts, options, options.endpoints ?? config.endpoints);
+  const prefetched = await prefetchPorts(uniquePorts, selections, options, runner);
   for (const port of uniquePorts) {
     checkAborted(options.signal, "discovery", reports, options.onEvent);
-    reports.push(await inspect(port, options, ignored, runner, prefetched));
+    reports.push(await inspect(port, options, selections.get(port) ?? {}, ignored, runner, prefetched));
   }
   emitEvent(options.onEvent, { type: "discovery-completed", ports: uniquePorts, timestamp: nowIso() });
 
@@ -516,7 +555,7 @@ export async function reclaimPorts(ports: number[], options: ReclaimOptions = {}
       const freshEntries: PortProcess[] = [];
       for (const port of requestedPorts) {
         checkAborted(options.signal, "revalidation", reports, options.onEvent);
-        const fresh = (await runner.discover(port, options)).find((item) => item.pid === entry.pid);
+        const fresh = (await runner.discover(port, withSelection(options, selections.get(port) ?? {}))).find((item) => item.pid === entry.pid);
         if (fresh) {
           freshEntries.push(fresh);
           const report = reports.find((item) => item.port === port);
@@ -563,11 +602,11 @@ export async function reclaimPorts(ports: number[], options: ReclaimOptions = {}
     if (report.state === "protected") continue;
     if (candidates.size === 0 && report.state !== "free") continue;
     if (failed.has(report)) {
-      await refreshOwners(report, options, runner);
+      await refreshOwners(report, options, selections.get(report.port) ?? {}, runner);
       continue;
     }
     try {
-      await verify(report, options, runner);
+      await verify(report, options, selections.get(report.port) ?? {}, runner);
     } catch (error) {
       if (error instanceof ReclaimCancelledError) {
         emitEvent(options.onEvent, { type: "cancelled", phase: error.phase, completedPorts: reports.map((p) => p.port), timestamp: nowIso() });

@@ -129,43 +129,113 @@ export interface RunSessionResult {
   exitCode: number;
   pid?: number;
   ports: number[];
+  readiness?: ReadinessResult;
+  signal?: NodeJS.Signals;
+}
+
+export interface RunLaunchOptions extends ReclaimOptions {
+  wait?: boolean | ReadinessOptions;
 }
 
 export async function runWithPort(
   ports: number[],
   command: string[],
-  options: ReclaimOptions = {},
+  options: RunLaunchOptions = {},
   runner: ProcessRunner = createProcessRunner(),
 ): Promise<RunSessionResult> {
   if (!command.length) throw new Error("No command specified after '--'.");
   const prep = await reclaimPorts(ports, options, runner);
-  if (!prep.ok) {
-    return { exitCode: 1, ports };
-  }
+  if (!prep.ok) return { exitCode: 1, ports };
+
   const [cmd, ...args] = command;
   return await new Promise<RunSessionResult>((resolve, reject) => {
     const child = spawn(cmd, args, { cwd: options.cwd ?? process.cwd(), stdio: "inherit" });
+    const startedAt = Date.now();
+    let readiness: ReadinessResult | undefined;
+    let readinessFailed = false;
+    let settled = false;
+    let forceKill: NodeJS.Timeout | undefined;
+    const readinessAbort = new AbortController();
+
+    const cleanup = () => {
+      process.removeListener("SIGINT", onSigInt);
+      process.removeListener("SIGTERM", onSigTerm);
+      options.signal?.removeEventListener("abort", onAbort);
+      if (forceKill) clearTimeout(forceKill);
+      readinessAbort.abort();
+    };
+    const stopChild = () => {
+      try { child.kill("SIGTERM"); } catch { /* already gone */ }
+      forceKill = setTimeout(() => { try { child.kill("SIGKILL"); } catch { /* already gone */ } }, 1000);
+      forceKill.unref?.();
+    };
     const forward = (sig: NodeJS.Signals) => {
-      try { child.kill(sig); } catch { /* ignore */ }
+      try { child.kill(sig); } catch { /* already gone */ }
     };
     const onSigInt = () => forward("SIGINT");
     const onSigTerm = () => forward("SIGTERM");
-    process.on("SIGINT", onSigInt);
-    process.on("SIGTERM", onSigTerm);
-
-    child.once("error", (err) => {
-      process.removeListener("SIGINT", onSigInt);
-      process.removeListener("SIGTERM", onSigTerm);
-      reject(err);
-    });
-    child.once("exit", (code, signal) => {
-      process.removeListener("SIGINT", onSigInt);
-      process.removeListener("SIGTERM", onSigTerm);
+    const onAbort = () => {
+      if (settled) return;
+      readinessFailed = true;
+      stopChild();
+    };
+    const finish = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      const childExit = code ?? (signal ? 1 : 0);
       resolve({
-        exitCode: code ?? (signal ? 1 : 0),
+        // A clean child exit cannot disguise a readiness timeout or an aborted launch.
+        exitCode: readinessFailed && childExit === 0 ? 1 : childExit,
         pid: child.pid,
         ports,
+        ...(readiness ? { readiness } : {}),
+        ...(signal ? { signal } : {}),
       });
+    };
+
+    process.on("SIGINT", onSigInt);
+    process.on("SIGTERM", onSigTerm);
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (options.signal?.aborted) onAbort();
+
+    // Probe while the child is starting, not from its exit handler: a long-running server would
+    // otherwise never report readiness, and an early exit would wait out the whole timeout.
+    if (options.wait) {
+      const waitOptions: ReadinessOptions = typeof options.wait === "object"
+        ? options.wait
+        : { port: ports[0], host: options.host, protocol: "tcp", timeoutMs: 10_000 };
+      void waitForReady({ ...waitOptions, signal: readinessAbort.signal }).then((result) => {
+        if (settled) return;
+        readiness = result;
+        if (!result.ready) {
+          readinessFailed = true;
+          stopChild();
+        }
+      }).catch((error: Error) => {
+        if (settled) return;
+        readiness = { ready: false, status: "timeout", elapsedMs: Date.now() - startedAt, detail: error.message };
+        readinessFailed = true;
+        stopChild();
+      });
+    }
+
+    child.once("error", (error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(error);
+    });
+    child.once("exit", (code, signal) => {
+      if (options.wait && !readiness) {
+        readiness = {
+          ready: false,
+          status: "not-listening",
+          elapsedMs: Date.now() - startedAt,
+          detail: `Command exited before readiness (${signal ?? `exit ${code ?? "unknown"}`}).`,
+        };
+      }
+      finish(code, signal);
     });
   });
 }

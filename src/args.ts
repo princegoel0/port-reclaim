@@ -48,6 +48,10 @@ export interface CliOptions {
   workspace?: string;
   docker?: boolean;
   environment?: boolean;
+  waitReady?: boolean;
+  waitProtocol?: "tcp" | "http";
+  waitPath?: string;
+  waitTimeoutMs?: number;
 }
 
 export function parseArgs(argv: string[]): CliOptions | undefined {
@@ -62,8 +66,9 @@ export function parseArgs(argv: string[]): CliOptions | undefined {
     "--watch": "watch", "--ndjson": "ndjson", "--all": "all",
     "--record-history": "recordHistory",
     "--graceful-only": "gracefulOnly", "--docker": "docker", "--environment": "environment",
+    "--wait-ready": "waitReady",
   };
-  const values = new Set(["--match", "-m", "--protocol", "--host", "--timeout", "--workspace", "--service", "--profile", "--duration", "--bundle", "--error-text", "--port", "--start-port"]);
+  const values = new Set(["--match", "-m", "--protocol", "--host", "--timeout", "--workspace", "--service", "--profile", "--duration", "--bundle", "--error-text", "--port", "--start-port", "--wait-protocol", "--wait-path", "--wait-timeout"]);
   const repeatable = new Set(["--service", "--port"]);
   const seen = new Set<string>();
   for (let index = 0; index < argv.length; index++) {
@@ -120,6 +125,17 @@ export function parseArgs(argv: string[]): CliOptions | undefined {
         const p = Number(value);
         if (p < 1 || p > 65535) return undefined;
         options.startPort = p;
+      }
+      if (key === "--wait-protocol") {
+        if (value !== "tcp" && value !== "http") return undefined;
+        options.waitProtocol = value;
+      }
+      if (key === "--wait-path") options.waitPath = value;
+      if (key === "--wait-timeout") {
+        if (!/^\d+$/.test(value)) return undefined;
+        const ms = Number(value);
+        if (ms < 1 || ms > 3600000) return undefined;
+        options.waitTimeoutMs = ms;
       }
     } else if (Object.hasOwn(flags, arg)) {
       Object.assign(options, { [flags[arg]]: true });

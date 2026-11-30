@@ -83,8 +83,9 @@ test("F37: parseConfig accepts declarative endpoint objects alongside numeric po
   });
   assert.deepEqual(cfg.ports, [3000, 8080]);
   assert.deepEqual(cfg.services?.web, [5173]);
-  assert.equal(cfg.endpoints?.length, 2);
+  assert.equal(cfg.endpoints?.length, 1);
   assert.equal(cfg.endpoints?.[0].label, "api");
+  assert.deepEqual(cfg.serviceEndpoints?.web, [{ port: 5173, protocol: "tcp", label: "vite" }]);
 });
 
 test("F38: opt-in conflict history records redacted entries, summarizes, and clears", async () => {

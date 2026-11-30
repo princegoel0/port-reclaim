@@ -5,8 +5,8 @@ import { readFile } from "node:fs/promises";
 import { pathToFileURL } from "node:url";
 import { createProcessRunner, socketMatches, type PortProcess, type ProcessRunner } from "./process.js";
 import { parseArgs, type CliOptions } from "./args.js";
-import { completeServices, generateCompletion } from "./completion.js";
-import { ConfigError, lintConfig, loadConfig, loadConfigWithProvenance, migrateConfig, type ReclaimConfig } from "./config.js";
+import { completeProfiles, completeServices, generateCompletion } from "./completion.js";
+import { ConfigError, lintConfig, loadConfig, loadConfigWithProvenance, migrateConfig, resolveEndpointSelection, type EndpointTarget, type ReclaimConfig } from "./config.js";
 import { appendConflictHistory, clearConflictHistory, readConflictHistory, summarizeConflictHistory } from "./history.js";
 import { runWithPort, suggestFreePort } from "./workflow.js";
 import { discoverProjectServices, writeInitConfig } from "./discover-config.js";
@@ -20,7 +20,7 @@ import {
   watchPorts,
   writeSupportBundle,
 } from "./diagnostics.js";
-import { inspectPorts, planReclaim, reclaimPorts, REPORT_SCHEMA_VERSION, type PlanResult, type PortReport } from "./reclaim.js";
+import { inspectPorts, planReclaim, reclaimPorts, REPORT_SCHEMA_VERSION, type PlanResult, type PortReport, type ReclaimResult } from "./reclaim.js";
 import { formatImpactSummary } from "./policy.js";
 import { paint, setColourMode } from "./style.js";
 
@@ -61,6 +61,10 @@ Safely reclaim local ports, or diagnose conflicts without terminating anything.
       --bundle FILE        With doctor: write a redacted support bundle to FILE.
       --error-text TEXT    With explain: read the endpoint from an EADDRINUSE message.
       --start-port N       First port to consider for suggest-port (default 3000).
+      --wait-ready         With run: wait for the launched endpoint to become ready.
+      --wait-protocol P    Readiness protocol: tcp or http (default tcp).
+      --wait-path PATH     HTTP readiness path (default /).
+      --wait-timeout MS    Readiness timeout in milliseconds (default 10000).
       --record-history     Append redacted conflict entries to .port-reclaim-history.json.
       --write                With init: write the discovered config instead of previewing it.
       --apply                With config migrate: rewrite the config file instead of previewing it.
@@ -77,6 +81,15 @@ Read-only modes (doctor, --json, --list, --check, --dry-run, inspect, explain,
 config, init, history, completion, suggest-port) never signal a process.`;
 
 function printUsage(): void { console.error(USAGE); }
+
+function fail(options: CliOptions, message: string, code: 1 | 2, usage = false): number {
+  if (options.json) console.log(JSON.stringify({ schemaVersion: REPORT_SCHEMA_VERSION, error: message }));
+  else {
+    console.error(`port-reclaim: ${message}`);
+    if (usage) printUsage();
+  }
+  return code;
+}
 
 function formatAge(ageMs: number): string {
   const totalSeconds = Math.floor(ageMs / 1000);
@@ -204,14 +217,15 @@ async function handleConfigCommand(options: CliOptions): Promise<number> {
         console.log(`Protected ports: ${config.ignore.length ? config.ignore.join(", ") : "(none)"}`);
         for (const p of config.ignore) console.log(`  ${p}: ${(provenance.ignoreSources[p] ?? []).join(" -> ")}`);
         console.log(`Services: ${config.services ? Object.keys(config.services).join(", ") : "(none)"}`);
+        for (const port of config.ports) {
+          const selection = resolveEndpointSelection(port, config.endpoints, options);
+          console.log(`  ${port}: ${selection.host ?? "*"}/${selection.protocol ?? "tcp+udp"}${options.host || options.protocol ? " (CLI selection takes precedence)" : ""}`);
+        }
         for (const [name, ports] of Object.entries(config.services ?? {})) {
           const src = provenance.serviceSources[name];
           console.log(`  ${name}: [${ports.join(", ")}] (from ${src?.source ?? "unknown"}${src?.overridden.length ? `; overrode ${src.overridden.join(", ")}` : ""})`);
-        }
-        if (config.endpoints?.length) {
-          console.log(`Endpoint declarations: ${config.endpoints.length} (metadata; not yet a selection constraint)`);
-          for (const e of config.endpoints) {
-            console.log(`  ${e.port}${e.protocol ? `/${e.protocol}` : ""}${e.host ? ` @${e.host}` : ""}${e.label ? ` (${e.label})` : ""}`);
+          for (const endpoint of config.serviceEndpoints?.[name] ?? []) {
+            console.log(`    ${endpoint.port}: ${endpoint.host ?? "*"}/${endpoint.protocol ?? "tcp+udp"}${endpoint.label ? ` (${endpoint.label})` : ""}`);
           }
         }
         if (provenance.profileApplied) console.log(`Profile applied: ${provenance.profileApplied}`);
@@ -242,6 +256,7 @@ async function handleConfigCommand(options: CliOptions): Promise<number> {
         ports,
         description: config.serviceMeta?.[name]?.description,
         protocol: config.serviceMeta?.[name]?.protocol,
+        shared: config.serviceMeta?.[name]?.shared,
         source: provenance.serviceSources[name]?.source,
       }));
       if (options.json) {
@@ -252,7 +267,8 @@ async function handleConfigCommand(options: CliOptions): Promise<number> {
         for (const item of catalog) {
           const proto = item.protocol ? ` (${item.protocol})` : "";
           const desc = item.description ? ` — ${item.description}` : "";
-          console.log(`${paint("bold", item.name)}: [${item.ports.join(", ")}]${proto}${desc}`);
+          const shared = item.shared ? " [shared]" : "";
+          console.log(`${paint("bold", item.name)}: [${item.ports.join(", ")}]${proto}${shared}${desc}`);
         }
       }
       return 0;
@@ -311,19 +327,26 @@ async function handleInitCommand(options: CliOptions): Promise<number> {
 
 export async function main(argv: string[] = process.argv.slice(2), runner: ProcessRunner = createProcessRunner()): Promise<number> {
   const options = parseArgs(argv);
-  if (!options) { printUsage(); return 2; }
+  if (!options) {
+    if (argv.includes("--json") || argv.includes("-j")) console.log(JSON.stringify({ schemaVersion: REPORT_SCHEMA_VERSION, error: "Invalid arguments." }));
+    else printUsage();
+    return 2;
+  }
   setColourMode(options.noColor ? "never" : "auto");
   if (options.help) { console.log(USAGE); return 0; }
   if (options.version) { console.log(await version()); return 0; }
   if (options.force && options.subcommand !== "init") {
-    console.error("port-reclaim: --force only overwrites a config for init; it never authorises terminating a process. Use --yes for that.");
-    return 2;
+    return fail(options, "--force only overwrites a config for init; it never authorises terminating a process. Use --yes for that.", 2);
   }
   if (options.subcommand === "config") return handleConfigCommand(options);
   if (options.subcommand === "init") return handleInitCommand(options);
   if (options.subcommand === "completion" && options.shell) {
-    const services = await completeServices(process.cwd());
-    console.log(generateCompletion(options.shell, services));
+    const wt = await getWorktreeContext(process.cwd());
+    const [services, profiles] = await Promise.all([
+      completeServices(process.cwd(), options.workspace, options.profile, wt?.branch),
+      completeProfiles(process.cwd(), options.workspace, options.profile, wt?.branch),
+    ]);
+    console.log(generateCompletion(options.shell, [...new Set([...services, ...profiles])]));
     return 0;
   }
   if (options.subcommand === "suggest-port") {
@@ -331,9 +354,7 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
     try {
       config = await loadConfig(process.cwd(), options.workspace, options.profile);
     } catch (error) {
-      console.error(`port-reclaim: ${(error as Error).message}`);
-      printUsage();
-      return 2;
+      return fail(options, (error as Error).message, 2, true);
     }
     const suggestion = await suggestFreePort({
       startPort: options.startPort ?? options.ports[0] ?? 3000,
@@ -374,15 +395,74 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
     return 0;
   }
   if (options.subcommand === "run") {
-    if (!options.ports.length) { console.error("run requires --port <port>."); return 2; }
-    if (!options.runCommand?.length) { console.error("run requires '-- <command>' after options."); return 2; }
-    const session = await runWithPort(options.ports, options.runCommand, {
-      ...options,
-      match: undefined,
-      alwaysConfirm: options.confirm,
-      sameProjectOnly: options.sameProjectOnly,
-      confirm,
-    }, runner);
+    if (!options.ports.length) { return fail(options, "run requires --port <port>.", 2); }
+    if (!options.runCommand?.length) { return fail(options, "run requires '-- <command>' after options.", 2); }
+    if (options.check || options.list) { return fail(options, "run cannot be combined with --check or --list.", 2); }
+    if (options.json && !options.dryRun) {
+      return fail(options, "run inherits the child's stdout, so --json is only supported with --dry-run.", 2);
+    }
+    if (options.yes && (options.confirm || options.sameProjectOnly)) {
+      return fail(options, "--yes cannot be combined with --confirm or --same-project-only.", 2);
+    }
+    let config: ReclaimConfig;
+    try {
+      const wt = await getWorktreeContext(process.cwd());
+      config = await loadConfig(process.cwd(), options.workspace, options.profile, wt?.branch);
+    } catch (error) {
+      return fail(options, (error as Error).message, 2);
+    }
+    if (options.dryRun) {
+      try {
+        const plan = await planReclaim(options.ports, {
+          ...options,
+          endpoints: config.endpoints,
+          match: undefined,
+          alwaysConfirm: options.confirm,
+          sameProjectOnly: options.sameProjectOnly,
+        }, runner);
+        if (options.json) console.log(JSON.stringify({ ...plan, command: options.runCommand }));
+        else {
+          reportPlanHuman(plan);
+          console.log(`Would launch: ${options.runCommand.join(" ")}`);
+        }
+        return 0;
+      } catch (error) {
+        return fail(options, (error as Error).message, error instanceof ConfigError ? 2 : 1);
+      }
+    }
+    let waitHost: string | undefined;
+    if (options.waitReady) {
+      if (options.ports.length !== 1) { return fail(options, "run --wait-ready requires exactly one --port.", 2); }
+      const selection = resolveEndpointSelection(options.ports[0], config.endpoints, options);
+      if (selection.protocol === "udp") { return fail(options, "run --wait-ready cannot probe a UDP endpoint; use tcp or http readiness.", 2); }
+      waitHost = selection.host ?? "127.0.0.1";
+    }
+    let session: Awaited<ReturnType<typeof runWithPort>>;
+    try {
+      session = await runWithPort(options.ports, options.runCommand, {
+        ...options,
+        endpoints: config.endpoints,
+        match: undefined,
+        alwaysConfirm: options.confirm,
+        sameProjectOnly: options.sameProjectOnly,
+        confirm,
+        ...(options.waitReady ? {
+          wait: {
+            port: options.ports[0],
+            host: waitHost,
+            protocol: options.waitProtocol ?? "tcp",
+            path: options.waitPath,
+            timeoutMs: options.waitTimeoutMs ?? 10_000,
+          },
+        } : {}),
+      }, runner);
+    } catch (error) {
+      return fail(options, (error as Error).message, error instanceof ConfigError ? 2 : 1);
+    }
+    if (options.waitReady && session.readiness && !session.readiness.ready) {
+      console.error(`port-reclaim: command did not become ready (${session.readiness.status}${session.readiness.detail ? `: ${session.readiness.detail}` : ""}).`);
+      return 1;
+    }
     return session.exitCode;
   }
   if (options.subcommand === "inspect") {
@@ -408,11 +488,10 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
     }
   }
   if (options.subcommand === "explain") {
-    if (!options.errorText) { console.error("explain requires --error-text."); return 2; }
+    if (!options.errorText) { return fail(options, "explain requires --error-text.", 2); }
     const parsed = parseErrorText(options.errorText);
     if (!parsed) {
-      console.error("Could not extract an unambiguous local endpoint from --error-text.");
-      return 2;
+      return fail(options, "Could not extract an unambiguous local endpoint from --error-text.", 2);
     }
     const reports = await inspectPorts([parsed.port], { ...options, host: parsed.host, protocol: parsed.protocol, doctor: true }, runner);
     if (options.json) console.log(JSON.stringify({ schemaVersion: REPORT_SCHEMA_VERSION, parsed, ports: reports }));
@@ -423,15 +502,13 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
     return 0;
   }
   if (options.yes && ((options.json && !options.dryRun) || options.check || options.doctor || options.confirm || options.sameProjectOnly)) {
-    console.error("port-reclaim: --json, --check and doctor only report and never terminate; --confirm and --same-project-only also cannot be combined with --yes.");
-    return 2;
+    return fail(options, "--json, --check and doctor only report and never terminate; --confirm and --same-project-only also cannot be combined with --yes.", 2);
   }
   if (options.sameProjectOnly && options.confirm) {
-    console.error("port-reclaim: --same-project-only cannot be combined with --confirm.");
-    return 2;
+    return fail(options, "--same-project-only cannot be combined with --confirm.", 2);
   }
-  if (options.docker && !options.doctor) { console.error("--docker requires doctor."); return 2; }
-  if (options.environment && !options.doctor) { console.error("--environment requires doctor."); return 2; }
+  if (options.docker && !options.doctor) { return fail(options, "--docker requires doctor.", 2); }
+  if (options.environment && !options.doctor) { return fail(options, "--environment requires doctor.", 2); }
   if (options.environment && options.doctor) {
     const envReport = await checkEnvironmentCapabilities();
     if (options.json) {
@@ -447,20 +524,23 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
   let pattern: RegExp | undefined;
   if (options.match !== undefined) {
     try { pattern = new RegExp(options.match, "i"); }
-    catch { console.error(`'${options.match}' is not a valid regular expression.`); return 2; }
-    if (options.ports.length || options.services?.length) { console.error("Pass either ports or --match, not both."); return 2; }
+    catch { return fail(options, `'${options.match}' is not a valid regular expression.`, 2); }
+    if (options.ports.length || options.services?.length) { return fail(options, "Pass either ports or --match, not both.", 2); }
   }
   const wt = options.doctor || options.profile === undefined ? await getWorktreeContext(process.cwd()) : undefined;
   let ports: number[];
+  let endpoints: EndpointTarget[] | undefined;
   try {
     const { config } = await loadConfigWithProvenance(process.cwd(), options.workspace, options.profile, wt?.branch);
     ports = [...options.ports];
+    endpoints = [...(config.endpoints ?? [])];
     for (const name of options.services ?? []) {
       if (!config.services || !Object.hasOwn(config.services, name)) throw new Error(`Unknown service '${name}'. Configure it in services.`);
       ports.push(...config.services[name]);
+      endpoints.push(...(config.serviceEndpoints?.[name] ?? []));
     }
     if (!ports.length && !pattern) ports = config.ports;
-  } catch (error) { console.error(`port-reclaim: ${(error as Error).message}`); printUsage(); return 2; }
+  } catch (error) { return fail(options, (error as Error).message, 2, true); }
   if (pattern) {
     let found: PortProcess[];
     try {
@@ -485,6 +565,7 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
     try {
       const plan = await planReclaim(ports, {
         ...options,
+        endpoints,
         match: pattern,
         worktreeKey: wt?.branch,
         alwaysConfirm: options.confirm,
@@ -492,15 +573,15 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
       }, runner);
       if (options.json) console.log(JSON.stringify({ ...(pattern ? { match: options.match } : {}), ...plan }));
       else reportPlanHuman(plan);
-      return 0;
+      return options.check && plan.ports.some((entry) => entry.action !== "no-action") ? 1 : 0;
     } catch (error) {
       if (options.json) console.log(JSON.stringify({ schemaVersion: REPORT_SCHEMA_VERSION, ports: [], error: (error as Error).message }));
       else console.error(paint("red", `port-reclaim: ${(error as Error).message}`));
       return 1;
     }
   }
-  if (options.watch && !options.doctor) { console.error("--watch requires doctor."); return 2; }
-  if (options.bundlePath && !options.doctor) { console.error("--bundle requires doctor."); return 2; }
+  if (options.watch && !options.doctor) { return fail(options, "--watch requires doctor.", 2); }
+  if (options.bundlePath && !options.doctor) { return fail(options, "--bundle requires doctor.", 2); }
   if (options.doctor && options.bundlePath) {
     const bundle = await buildSupportBundle(ports, options, runner);
     const written = await writeSupportBundle(options.bundlePath, bundle);
@@ -534,11 +615,11 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
   if (options.json || options.list || options.doctor || options.check) {
     let reports: PortReport[];
     try {
-      reports = await inspectPorts(ports, { ...options, worktreeKey: wt?.branch }, runner);
+      reports = await inspectPorts(ports, { ...options, endpoints, worktreeKey: wt?.branch }, runner);
     } catch (error) {
       if (options.json) console.log(JSON.stringify({ schemaVersion: REPORT_SCHEMA_VERSION, ports: [], error: (error as Error).message }));
       else console.error(paint("red", `port-reclaim: ${(error as Error).message}`));
-      return 1;
+      return error instanceof ConfigError ? 2 : 1;
     }
     if (options.json) {
       console.log(JSON.stringify({
@@ -562,7 +643,13 @@ export async function main(argv: string[] = process.argv.slice(2), runner: Proce
     }
     return options.check && reports.some((report) => report.state !== "free") ? 1 : 0;
   }
-  const result = await reclaimPorts(ports, { ...options, worktreeKey: wt?.branch, match: pattern, alwaysConfirm: options.confirm, sameProjectOnly: options.sameProjectOnly, confirm }, runner);
+  let result: ReclaimResult;
+  try {
+    result = await reclaimPorts(ports, { ...options, endpoints, worktreeKey: wt?.branch, match: pattern, alwaysConfirm: options.confirm, sameProjectOnly: options.sameProjectOnly, confirm }, runner);
+  } catch (error) {
+    if (error instanceof ConfigError) return fail(options, (error as Error).message, 2);
+    throw error;
+  }
   if (options.recordHistory) {
     await appendConflictHistory(process.cwd(), result.ports.map((r) => ({
       timestamp: new Date().toISOString(),

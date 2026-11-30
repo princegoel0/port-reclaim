@@ -32,7 +32,8 @@
         "additionalProperties": false,
         "properties": {
           "description": { "type": "string" },
-          "protocol": { "type": "string", "enum": ["tcp", "udp"] }
+          "protocol": { "type": "string", "enum": ["tcp", "udp"] },
+          "shared": { "type": "boolean" }
         }
       }
     },
@@ -61,7 +62,7 @@
           "properties": {
             "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
             "protocol": { "type": "string", "enum": ["tcp", "udp"] },
-            "host": { "type": "string" },
+            "host": { "anyOf": [{ "type": "string", "format": "ipv4" }, { "type": "string", "format": "ipv6" }] },
             "label": { "type": "string" }
           }
         }

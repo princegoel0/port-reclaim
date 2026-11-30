@@ -44,16 +44,29 @@ export const CLI_FLAGS = [
   "--force",
   "--port",
   "--start-port",
+  "--wait-ready",
+  "--wait-protocol",
+  "--wait-path",
+  "--wait-timeout",
   "--record-history",
   "--no-color",
   "--help",
   "--version",
 ] as const;
 
-export async function completeServices(cwd: string): Promise<string[]> {
+export async function completeServices(cwd: string, workspace?: string, profile?: string, worktreeKey?: string): Promise<string[]> {
   try {
-    const config = await loadConfig(cwd);
+    const config = await loadConfig(cwd, workspace, profile, worktreeKey);
     return Object.keys(config.services ?? {});
+  } catch {
+    return [];
+  }
+}
+
+export async function completeProfiles(cwd: string, workspace?: string, profile?: string, worktreeKey?: string): Promise<string[]> {
+  try {
+    const config = await loadConfig(cwd, workspace, profile, worktreeKey);
+    return Object.keys(config.profiles ?? {});
   } catch {
     return [];
   }

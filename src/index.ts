@@ -41,6 +41,8 @@ export {
   parseDurationMs,
   parseErrorText,
   redactPath,
+  redactSecrets,
+  redactText,
   watchPorts,
   writeSupportBundle,
 } from "./diagnostics.js";
@@ -55,10 +57,10 @@ export type {
   WatchTransition,
 } from "./diagnostics.js";
 export { MESSAGES } from "./messages.js";
-export { completeServices, generateCompletion, CLI_SUBCOMMANDS, CLI_FLAGS } from "./completion.js";
+export { completeServices, completeProfiles, generateCompletion, CLI_SUBCOMMANDS, CLI_FLAGS } from "./completion.js";
 export type { ShellKind } from "./completion.js";
 export { suggestFreePort, waitForReady, runWithPort } from "./workflow.js";
-export type { SuggestPortOptions, SuggestPortResult, ReadinessOptions, ReadinessResult, RunSessionResult } from "./workflow.js";
+export type { SuggestPortOptions, SuggestPortResult, ReadinessOptions, ReadinessResult, RunSessionResult, RunLaunchOptions } from "./workflow.js";
 export {
   appendConflictHistory,
   clearConflictHistory,
@@ -79,6 +81,7 @@ export {
   parseConfig,
   ConfigError,
   RESERVED_SUBCOMMANDS,
+  resolveEndpointSelection,
 } from "./config.js";
 export type {
   ReclaimConfig,
@@ -91,7 +94,7 @@ export type {
   ConfigLintResult,
   ConfigMigrationResult,
 } from "./config.js";
-export { discoverProjectServices, extractComposeServices, extractPortsFromScript, writeInitConfig } from "./discover-config.js";
+export { discoverProjectServices, extractComposeServices, extractPortsFromScript, extractFrameworkPorts, writeInitConfig } from "./discover-config.js";
 export type { DiscoveredServiceSuggestion, InitProposal } from "./discover-config.js";
 export { getWorktreeContext, parseGitWorktreeList } from "./git.js";
 export type { GitWorktreeContext, WorktreeInfo } from "./git.js";

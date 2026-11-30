@@ -327,7 +327,7 @@ test("--json cannot be combined with --yes", async () => {
   const output = capture();
   try {
     assert.equal(await main(["3000", "--json", "--yes"], runner), 2);
-    assert.match(output.error.join("\n"), /only report and never terminate/);
+    assert.match(JSON.parse(output.log.join("")).error, /only report and never terminate/);
   } finally {
     output.restore();
   }

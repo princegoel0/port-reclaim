@@ -1,6 +1,7 @@
 import { copyFile, readFile, realpath, rename, writeFile } from "node:fs/promises";
+import { isIP } from "node:net";
 import path from "node:path";
-import type { Protocol } from "./process.js";
+import type { Protocol, Selection } from "./process.js";
 
 export const RESERVED_SUBCOMMANDS = new Set([
   "doctor",
@@ -23,6 +24,7 @@ export interface ProfileConfig {
 export interface ServiceMetadata {
   description?: string;
   protocol?: Protocol;
+  shared?: boolean;
 }
 
 export interface WorktreeTargetConfig {
@@ -43,6 +45,7 @@ export interface ReclaimConfig {
   ignore: number[];
   services?: Record<string, number[]>;
   endpoints?: EndpointTarget[];
+  serviceEndpoints?: Record<string, EndpointTarget[]>;
   profiles?: Record<string, ProfileConfig>;
   serviceMeta?: Record<string, ServiceMetadata>;
   worktrees?: Record<string, WorktreeTargetConfig>;
@@ -93,7 +96,7 @@ function parseTargetList(value: unknown, field: string): { ports: number[]; endp
       const port = typeof obj.port === "number" ? obj.port : NaN;
       if (!Number.isInteger(port) || port < 1 || port > 65535) throw new ConfigError(`${field} contains an invalid endpoint port: ${String(obj.port)}.`);
       if (obj.protocol !== undefined && obj.protocol !== "tcp" && obj.protocol !== "udp") throw new ConfigError(`${field} contains invalid protocol.`);
-      if (obj.host !== undefined && typeof obj.host !== "string") throw new ConfigError(`${field} host must be a string.`);
+      if (obj.host !== undefined && (typeof obj.host !== "string" || !isIP(obj.host))) throw new ConfigError(`${field} host must be an IPv4 or IPv6 address.`);
       if (obj.label !== undefined && typeof obj.label !== "string") throw new ConfigError(`${field} label must be a string.`);
       ports.push(port);
       endpoints.push({
@@ -151,13 +154,15 @@ export function parseConfig(value: unknown): ReclaimConfig {
   if (config.services !== undefined) {
     if (!config.services || typeof config.services !== "object" || Array.isArray(config.services)) throw new ConfigError("services must be an object mapping names to port arrays.");
     result.services = Object.create(null) as Record<string, number[]>;
+    result.serviceEndpoints = Object.create(null) as Record<string, EndpointTarget[]>;
     for (const [name, ports] of Object.entries(config.services)) {
-      if (!/^[a-zA-Z][\w-]*$/.test(name) || name === "doctor") throw new ConfigError(`Invalid service name '${name}'.`);
+      if (!/^[a-zA-Z][\w-]*$/.test(name) || RESERVED_SUBCOMMANDS.has(name)) throw new ConfigError(`Invalid service name '${name}'.`);
       const parsed = parseTargetList(ports, `services.${name}`);
       if (!parsed.ports.length) throw new ConfigError(`services.${name} must contain at least one port.`);
       result.services[name] = parsed.ports;
-      if (parsed.endpoints.length) (result.endpoints ??= []).push(...parsed.endpoints);
+      if (parsed.endpoints.length) result.serviceEndpoints[name] = parsed.endpoints;
     }
+    if (!Object.keys(result.serviceEndpoints).length) delete result.serviceEndpoints;
   }
   if (config.profiles !== undefined) {
     if (!config.profiles || typeof config.profiles !== "object" || Array.isArray(config.profiles)) throw new ConfigError("profiles must be an object.");
@@ -184,9 +189,11 @@ export function parseConfig(value: unknown): ReclaimConfig {
       const meta = rawMeta as Record<string, unknown>;
       if (meta.description !== undefined && typeof meta.description !== "string") throw new ConfigError(`serviceMeta.${name}.description must be a string.`);
       if (meta.protocol !== undefined && meta.protocol !== "tcp" && meta.protocol !== "udp") throw new ConfigError(`serviceMeta.${name}.protocol must be tcp or udp.`);
+      if (meta.shared !== undefined && typeof meta.shared !== "boolean") throw new ConfigError(`serviceMeta.${name}.shared must be a boolean.`);
       result.serviceMeta[name] = {
         ...(meta.description !== undefined ? { description: meta.description } : {}),
         ...(meta.protocol !== undefined ? { protocol: meta.protocol } : {}),
+        ...(meta.shared !== undefined ? { shared: meta.shared } : {}),
       };
     }
   }
@@ -220,25 +227,49 @@ async function optionalFile(file: string): Promise<string | undefined> {
   }
 }
 
-function mergeEndpoints(base: EndpointTarget[] | undefined, extra: EndpointTarget[] | undefined): EndpointTarget[] | undefined {
-  if (!base?.length && !extra?.length) return undefined;
-  const seen = new Set<string>();
-  const endpoints: EndpointTarget[] = [];
-  for (const endpoint of [...(base ?? []), ...(extra ?? [])]) {
-    const key = `${endpoint.port}|${endpoint.protocol ?? ""}|${endpoint.host ?? ""}|${endpoint.label ?? ""}`;
-    if (seen.has(key)) continue;
-    seen.add(key);
-    endpoints.push(endpoint);
+export function resolveEndpointSelection(
+  port: number,
+  endpoints: EndpointTarget[] | undefined,
+  override: Selection = {},
+): Selection {
+  // A complete CLI selection is unambiguous and overrides every declaration field-by-field.
+  if (override.protocol && override.host) return { protocol: override.protocol, host: override.host };
+  const distinct = new Map<string, { protocol?: Protocol; host?: string }>();
+  for (const endpoint of endpoints ?? []) {
+    if (endpoint.port !== port) continue;
+    const key = `${endpoint.protocol ?? ""}|${endpoint.host ?? ""}`;
+    if (!distinct.has(key)) distinct.set(key, { ...(endpoint.protocol ? { protocol: endpoint.protocol } : {}), ...(endpoint.host ? { host: endpoint.host } : {}) });
   }
-  return endpoints;
+  // Ambiguity must never turn into unrestricted discovery: that could select and kill an owner the
+  // configuration never named. Require a complete CLI selection instead.
+  if (distinct.size > 1) {
+    throw new ConfigError(`Port ${port} has multiple endpoint declarations; pass both --host and --protocol to choose one.`);
+  }
+  const endpoint = distinct.values().next().value as { protocol?: Protocol; host?: string } | undefined;
+  const protocol = override.protocol ?? endpoint?.protocol;
+  const host = override.host ?? endpoint?.host;
+  return { ...(protocol ? { protocol } : {}), ...(host ? { host } : {}) };
 }
 
 function merge(base: ReclaimConfig, extra: ReclaimConfig): ReclaimConfig {
+  const ports = extra.ports.length ? extra.ports : base.ports;
+  // A child that replaces the default port list replaces its endpoint declarations too; keeping the
+  // parent's endpoints would apply a stale host/protocol to a different target.
+  const endpoints = extra.ports.length ? extra.endpoints : base.endpoints;
+  const services = base.services || extra.services ? { ...base.services, ...extra.services } : undefined;
+  const serviceEndpoints: Record<string, EndpointTarget[]> = {};
+  for (const name of Object.keys(services ?? {})) {
+    const declared = extra.services && Object.hasOwn(extra.services, name)
+      ? extra.serviceEndpoints?.[name]
+      : base.serviceEndpoints?.[name];
+    if (declared?.length) serviceEndpoints[name] = declared;
+  }
   return {
-    ports: extra.ports.length ? extra.ports : base.ports,
+    ports,
     ignore: [...new Set([...base.ignore, ...extra.ignore])],
-    ...(mergeEndpoints(base.endpoints, extra.endpoints) ? { endpoints: mergeEndpoints(base.endpoints, extra.endpoints) } : {}),
-    ...(base.services || extra.services ? { services: { ...base.services, ...extra.services } } : {}),
+    ...(endpoints ? { endpoints } : {}),
+    ...(services ? { services } : {}),
+    ...(Object.keys(serviceEndpoints).length ? { serviceEndpoints } : {}),
     ...(base.profiles || extra.profiles ? { profiles: { ...base.profiles, ...extra.profiles } } : {}),
     ...(base.serviceMeta || extra.serviceMeta ? { serviceMeta: { ...base.serviceMeta, ...extra.serviceMeta } } : {}),
     ...(base.worktrees || extra.worktrees ? { worktrees: { ...base.worktrees, ...extra.worktrees } } : {}),
@@ -386,14 +417,6 @@ export async function lintConfig(cwd: string, workspace?: string, profile?: stri
   const portToServices = new Map<number, string[]>();
   for (const [name, ports] of Object.entries(config.services ?? {})) {
     const src = provenance.serviceSources[name]?.source;
-    if (RESERVED_SUBCOMMANDS.has(name)) {
-      warnings.push({
-        severity: "warning",
-        code: "RESERVED_SERVICE_NAME",
-        message: `Service '${name}' matches a CLI subcommand; invoke it with '--service ${name}' or 'service:${name}'.`,
-        source: src,
-      });
-    }
     if ((provenance.serviceSources[name]?.overridden.length ?? 0) > 0) {
       warnings.push({
         severity: "warning",
@@ -424,6 +447,30 @@ export async function lintConfig(cwd: string, workspace?: string, profile?: stri
         code: "DUPLICATE_SERVICE_PORT",
         message: `Port ${port} is assigned to multiple services: ${names.join(", ")}.`,
       });
+    }
+  }
+
+  const endpointGroups: Array<[string, EndpointTarget[] | undefined]> = [
+    ["ports", config.endpoints],
+    ...Object.entries(config.serviceEndpoints ?? {}).map(([name, endpoints]) => [`service '${name}'`, endpoints] as [string, EndpointTarget[]]),
+  ];
+  for (const [source, declared] of endpointGroups) {
+    const endpointsByPort = new Map<number, EndpointTarget[]>();
+    for (const endpoint of declared ?? []) {
+      const list = endpointsByPort.get(endpoint.port) ?? [];
+      list.push(endpoint);
+      endpointsByPort.set(endpoint.port, list);
+    }
+    for (const [port, endpoints] of endpointsByPort) {
+      const protocols = new Set(endpoints.map((endpoint) => endpoint.protocol ?? "tcp+udp"));
+      const hosts = new Set(endpoints.map((endpoint) => endpoint.host ?? "*"));
+      if (protocols.size > 1 || hosts.size > 1) {
+        warnings.push({
+          severity: "warning",
+          code: "CONFLICTING_ENDPOINTS",
+          message: `Port ${port} has conflicting endpoint declarations in ${source}. Use one consistent host/protocol declaration or pass both --host and --protocol.`,
+        });
+      }
     }
   }
 
@@ -461,7 +508,7 @@ export async function migrateConfig(cwd: string, apply = false): Promise<ConfigM
     $schema: typeof before.$schema === "string" ? before.$schema : "https://unpkg.com/port-reclaim/port-reclaim.schema.json",
     ports: toConfiguredTargets(parsed.ports, parsed.endpoints),
     ignore: parsed.ignore,
-    ...(parsed.services ? { services: Object.fromEntries(Object.entries(parsed.services).map(([name, ports]) => [name, toConfiguredTargets(ports, parsed.endpoints)])) } : {}),
+    ...(parsed.services ? { services: Object.fromEntries(Object.entries(parsed.services).map(([name, ports]) => [name, toConfiguredTargets(ports, parsed.serviceEndpoints?.[name])])) } : {}),
     ...(parsed.profiles ? { profiles: parsed.profiles } : {}),
     ...(parsed.serviceMeta ? { serviceMeta: parsed.serviceMeta } : {}),
     ...(parsed.worktrees ? { worktrees: parsed.worktrees } : {}),

@@ -46,6 +46,48 @@ export function extractPortsFromScript(script: string): { ports: number[]; unres
   return { ports: [...ports], unresolved };
 }
 
+function withoutComments(text: string): string {
+  return text
+    .replace(/\/\*[\s\S]*?\*\//g, " ")
+    .split(/\r?\n/)
+    .map((line) => line.replace(/(^|[^:])\/\/.*$/, "$1").replace(/#.*$/, ""))
+    .join("\n");
+}
+
+export function extractFrameworkPorts(cwdText: { name: string; text: string }[]): DiscoveredServiceSuggestion[] {
+  const suggestions: DiscoveredServiceSuggestion[] = [];
+  for (const { name, text } of cwdText) {
+    const source = withoutComments(text);
+    const ports = new Set<number>();
+    const unresolved = new Set<string>();
+    for (const match of source.matchAll(/\b(?:port|server\.port)\b\s*["']?\s*(?:=|:)\s*["']?(\d{1,5})["']?/gi)) {
+      const port = Number(match[1]);
+      if (validPort(port)) ports.add(port);
+    }
+    for (const match of source.matchAll(/\bport\s*:=\s*(\d{1,5})\b/g)) {
+      const port = Number(match[1]);
+      if (validPort(port)) ports.add(port);
+    }
+    for (const match of source.matchAll(/\b(?:Addr|addr)\s*[:=]\s*["']:(\d{1,5})["']/g)) {
+      const port = Number(match[1]);
+      if (validPort(port)) ports.add(port);
+    }
+    for (const match of source.matchAll(/\b(?:PORT|SERVER_PORT)\s*(?:=|:)\s*(\$[A-Za-z_{}][A-Za-z0-9_.{}]*)/g)) {
+      unresolved.add(match[1]);
+    }
+    if (ports.size || unresolved.size) {
+      suggestions.push({
+        name,
+        ports: [...ports],
+        source: name,
+        confidence: ports.size ? "high" : "low",
+        ...(unresolved.size ? { unresolved: [...unresolved] } : {}),
+      });
+    }
+  }
+  return suggestions;
+}
+
 export function extractComposeServices(content: string): DiscoveredServiceSuggestion[] {
   const suggestions: DiscoveredServiceSuggestion[] = [];
   let inServices = false;
@@ -155,9 +197,9 @@ export async function discoverProjectServices(cwd: string): Promise<InitProposal
     const text = await readOptionalText(path.join(cwd, envFile));
     if (!text) continue;
     for (const rawLine of text.split(/\r?\n/)) {
-      const line = rawLine.trim();
+      const line = rawLine.replace(/\s+#.*$/, "").trim().replace(/^export\s+/, "");
       if (!line || line.startsWith("#")) continue;
-      // Read ONLY explicit PORT or *_PORT variables; never read or expose secrets.
+      // Only port-shaped variables are emitted; every other value is discarded unread.
       const match = line.match(/^(PORT|[A-Z][A-Z0-9_]*_PORT)\s*=\s*["']?(\d{1,5})["']?\s*$/);
       if (match) {
         const port = Number(match[2]);
@@ -181,10 +223,41 @@ export async function discoverProjectServices(cwd: string): Promise<InitProposal
     }
   }
 
+  const frameworkFiles: Array<{ file: string; name: string }> = [
+    { file: "next.config.js", name: "next" },
+    { file: "next.config.mjs", name: "next" },
+    { file: "angular.json", name: "angular" },
+    { file: "application.properties", name: "java" },
+    { file: "application.yml", name: "java" },
+    { file: "build.gradle", name: "gradle" },
+    { file: "build.gradle.kts", name: "gradle" },
+  ];
+  for (const item of frameworkFiles) {
+    const text = await readOptionalText(path.join(cwd, item.file));
+    if (!text) continue;
+    suggestions.push(...extractFrameworkPorts([{ name: item.name, text: `${item.file}\n${text}` }]).map((entry) => ({
+      ...entry,
+      source: item.file,
+    })));
+  }
+
+  for (const goFile of ["main.go", "cmd/server/main.go", "cmd/api/main.go"]) {
+    const text = await readOptionalText(path.join(cwd, goFile));
+    if (!text) continue;
+    suggestions.push(...extractFrameworkPorts([{ name: "go", text }]).map((entry) => ({ ...entry, source: goFile })));
+  }
+
   const services: Record<string, number[]> = Object.create(null);
   const allPorts = new Set<number>();
   for (const item of suggestions) {
-    if (!item.ports.length || !/^[a-zA-Z][\w-]*$/.test(item.name)) continue;
+    if (!item.ports.length) {
+      if (item.unresolved?.length) warnings.push(`Skipped '${item.name}' from ${item.source}: unresolved port ${item.unresolved.join(", ")}.`);
+      continue;
+    }
+    if (!/^[a-zA-Z][\w-]*$/.test(item.name)) {
+      warnings.push(`Skipped '${item.name}' from ${item.source}: the name is not a valid service identifier.`);
+      continue;
+    }
     if (!services[item.name]) services[item.name] = [];
     for (const p of item.ports) {
       if (!services[item.name].includes(p)) services[item.name].push(p);

@@ -7,6 +7,7 @@ import {
   discoverProjectServices,
   extractComposeServices,
   lintConfig,
+  loadConfig,
   loadConfigWithProvenance,
   migrateConfig,
   parseArgs,
@@ -49,11 +50,14 @@ test("F07/F11/F32: loadConfigWithProvenance tracks sources, profiles, and servic
 test("F08/F32: lintConfig flags ignored defaults, duplicate service ports, and reserved service names", async () => {
   const dir = await mkdtemp(path.join(os.tmpdir(), "pr-wave2-lint-"));
   try {
+    await writeFile(path.join(dir, "port-reclaim.config.json"), JSON.stringify({ services: { config: [3000] } }));
+    await assert.rejects(loadConfig(dir), /Invalid service name/);
+
     await writeFile(path.join(dir, "port-reclaim.config.json"), JSON.stringify({
       ports: [5432],
       ignore: [5432],
       services: {
-        config: [3000],
+        web: [3000],
         api: [3000],
       },
       worktrees: {
@@ -65,7 +69,6 @@ test("F08/F32: lintConfig flags ignored defaults, duplicate service ports, and r
     assert.equal(lint.ok, false);
     assert.ok(lint.errors.some((e) => e.code === "UNKNOWN_WORKTREE_PROFILE"));
     assert.ok(lint.warnings.some((w) => w.code === "DEFAULT_PORT_IGNORED"));
-    assert.ok(lint.warnings.some((w) => w.code === "RESERVED_SERVICE_NAME"));
     assert.ok(lint.warnings.some((w) => w.code === "DUPLICATE_SERVICE_PORT"));
 
     // Unambiguous service lookup still works even when service is named 'config'

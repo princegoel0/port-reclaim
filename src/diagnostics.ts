@@ -173,10 +173,41 @@ export function redactPath(value: string | undefined, cwd: string, home = os.hom
   return "<EXTERNAL>";
 }
 
+const SECRET_KEY = String.raw`["']?(?:password|passwd|pwd|secret|token|api[_-]?key|access[_-]?key|private[_-]?key|authorization|credential)["']?`;
+
+export function redactSecrets(value: string): string {
+  return value
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/gi, "$1<REDACTED>")
+    .replace(/\b(Basic\s+)[A-Za-z0-9+/=]{8,}/gi, "$1<REDACTED>")
+    .replace(/\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g, "<REDACTED>")
+    .replace(/\b(?:npm_|ghp_|github_pat_)[A-Za-z0-9_]{20,}\b/g, "<REDACTED>")
+    .replace(/(https?:\/\/)[^/@\s]+@/gi, "$1<REDACTED>@")
+    .replace(new RegExp(`(${SECRET_KEY}\\s*[:=]\\s*)("(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*')`, "gi"), "$1<REDACTED>")
+    .replace(new RegExp(`(${SECRET_KEY}\\s*[:=]\\s*)([^\\r\\n,;]+)`, "gi"), (match, prefix: string, raw: string) => {
+      if (/^(?:missing|none|null|unset|required|not set)$/i.test(raw.trim())) return match;
+      return `${prefix}<REDACTED>`;
+    });
+}
+
+export function redactText(value: string | undefined, cwd: string, home = os.homedir()): string | undefined {
+  if (!value) return value;
+  let redacted = value;
+  for (const [target, marker] of [[path.resolve(cwd), "<CWD>"], [path.resolve(home), "<HOME>"]] as const) {
+    const escaped = target.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    redacted = redacted.replace(new RegExp(escaped, "gi"), marker);
+  }
+  // Free text can embed an absolute path without being a path itself. Hide the remaining Windows
+  // drive paths and POSIX paths, while leaving URL schemes alone.
+  redacted = redacted
+    .replace(/(^|[\s("'=])([A-Za-z]:[\\/][^\s)"']+)/g, "$1<EXTERNAL>")
+    .replace(/(^|[\s("'=])(\/(?!\/)[^\s)"']+)/g, "$1<EXTERNAL>");
+  return redactSecrets(redacted);
+}
+
 export interface SupportBundle {
   schemaVersion: number;
   generatedAt: string;
-  redaction: { cwdReplaced: boolean; homeReplaced: boolean; externalHidden: boolean; envExcluded: true };
+  redaction: { cwdReplaced: boolean; homeReplaced: boolean; externalHidden: boolean; secretsRedacted: boolean; envExcluded: true };
   environment: EnvironmentReport;
   reports: PortReport[];
 }
@@ -191,32 +222,28 @@ export async function buildSupportBundle(
     checkEnvironmentCapabilities(),
     inspectPorts(ports, { ...options, doctor: true }, runner),
   ]);
-  const redaction = { cwdReplaced: false, homeReplaced: false, externalHidden: false, envExcluded: true as const };
-  const hide = (value: string | undefined): string | undefined => {
-    const next = redactPath(value, cwd);
-    if (next?.startsWith("<CWD>")) redaction.cwdReplaced = true;
-    else if (next?.startsWith("<HOME>")) redaction.homeReplaced = true;
-    else if (next === "<EXTERNAL>") redaction.externalHidden = true;
-    return next;
+  const redaction = { cwdReplaced: false, homeReplaced: false, externalHidden: false, secretsRedacted: false, envExcluded: true as const };
+  const sanitize = (value: unknown): unknown => {
+    if (typeof value === "string") {
+      const next = redactText(value, cwd) ?? value;
+      if (next.includes("<CWD>") && !value.includes("<CWD>")) redaction.cwdReplaced = true;
+      if (next.includes("<HOME>") && !value.includes("<HOME>")) redaction.homeReplaced = true;
+      if (next.includes("<EXTERNAL>") && !value.includes("<EXTERNAL>")) redaction.externalHidden = true;
+      if (next.includes("<REDACTED>") && !value.includes("<REDACTED>")) redaction.secretsRedacted = true;
+      return next;
+    }
+    if (Array.isArray(value)) return value.map(sanitize);
+    if (value && typeof value === "object") {
+      return Object.fromEntries(Object.entries(value).map(([key, entry]) => [key, sanitize(entry)]));
+    }
+    return value;
   };
-  // Free text can carry the same absolute paths as the structured fields, so it goes through the
-  // same replacement instead of being copied out untouched.
-  const redactedReports = reports.map((report) => ({
-    ...report,
-    ...(report.message ? { message: hide(report.message) } : {}),
-    ...(report.nextSteps ? { nextSteps: report.nextSteps.map((step) => hide(step) ?? step) } : {}),
-    ...(report.warnings ? { warnings: report.warnings.map((warning) => hide(warning) ?? warning) } : {}),
-    processes: report.processes.map((proc) => ({
-      ...proc,
-      ...(proc.cwd ? { cwd: hide(proc.cwd) } : {}),
-    })),
-  }));
   return {
     schemaVersion: REPORT_SCHEMA_VERSION,
     generatedAt: new Date().toISOString(),
     redaction,
-    environment,
-    reports: redactedReports,
+    environment: sanitize(environment) as EnvironmentReport,
+    reports: sanitize(reports) as PortReport[],
   };
 }
 
