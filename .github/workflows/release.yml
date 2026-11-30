@@ -16,7 +16,27 @@ permissions:
   id-token: write
 
 jobs:
+  validate:
+    if: github.event_name == 'push'
+    name: Validate Node ${{ matrix.node }} on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: [18, 20, 22, 24]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node }}
+          cache: npm
+      - run: npm ci
+      - run: npm test
+
   release:
+    needs: validate
+    if: ${{ !cancelled() && (github.event_name == 'workflow_dispatch' || needs.validate.result == 'success') }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -39,6 +59,14 @@ jobs:
       - run: npm test
         if: github.event_name == 'push'
 
+      - name: Verify tag version and package contents
+        if: github.event_name == 'push'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          node --input-type=module -e 'import fs from "node:fs"; const p = JSON.parse(fs.readFileSync("package.json", "utf8")); if (process.env.RELEASE_TAG !== `v${p.version}`) throw new Error("Tag must match package version");'
+          npm pack --dry-run
+
       - run: npm publish --provenance --access public
         if: github.event_name == 'push'
         env:
@@ -56,11 +84,17 @@ jobs:
             inblock { print }
           ' CHANGELOG.md > notes.md 2>/dev/null || true
 
+          # A backfill must not steal the Latest badge from a newer release. Compare against
+          # the remote tags rather than the shallow checkout, which may contain only this tag.
+          highest=$(gh api "repos/$GITHUB_REPOSITORY/tags" --paginate --jq '.[].name' | awk 'index($0, "-") == 0' | sort -V | tail -1)
+          latest=false
+          if [ "$TAG" = "$highest" ]; then latest=true; fi
+
           if [ -s notes.md ]; then
-            gh release create "$TAG" --title "$TAG" --notes-file notes.md \
-              || gh release edit "$TAG" --title "$TAG" --notes-file notes.md
+            gh release create "$TAG" --title "$TAG" --notes-file notes.md --latest="$latest" \
+              || gh release edit "$TAG" --title "$TAG" --notes-file notes.md --latest="$latest"
           else
             echo "No CHANGELOG section for ${version}; falling back to generated notes."
-            gh release create "$TAG" --title "$TAG" --generate-notes \
-              || gh release edit "$TAG" --title "$TAG"
+            gh release create "$TAG" --title "$TAG" --generate-notes --latest="$latest" \
+              || gh release edit "$TAG" --title "$TAG" --latest="$latest"
           fi

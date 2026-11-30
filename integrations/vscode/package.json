@@ -1,0 +1,20 @@
+{
+  "name": "port-reclaim-vscode",
+  "displayName": "Port Reclaim",
+  "description": "Read-only local port inspection, dry-run plans, and explicit policy-aware reclamation via port-reclaim.",
+  "version": "0.8.0",
+  "engines": { "vscode": "^1.85.0" },
+  "categories": ["Other"],
+  "activationEvents": ["onCommand:portReclaim.inspectAll", "onCommand:portReclaim.planPort", "onCommand:portReclaim.reclaimPort"],
+  "main": "./extension.js",
+  "dependencies": {
+    "port-reclaim": "^0.8.0"
+  },
+  "contributes": {
+    "commands": [
+      { "command": "portReclaim.inspectAll", "title": "Port Reclaim: Inspect All Listeners" },
+      { "command": "portReclaim.planPort", "title": "Port Reclaim: Dry-Run Plan for Port" },
+      { "command": "portReclaim.reclaimPort", "title": "Port Reclaim: Reclaim Port (Explicit)" }
+    ]
+  }
+}

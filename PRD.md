@@ -1,5 +1,57 @@
 # PRD: Smart Port Reclaimer (`port-reclaim`)
 
+## Current release: 0.8.0
+
+The specification below records the original design and measurements through
+0.5.0. The 0.6.0 through 0.8.0 behaviour in README.md and CHANGELOG.md supersedes it where noted:
+
+- Reclaim and the high-level library API share policy, protection, and verification.
+  Every discovered process carries a stable start identity, revalidated immediately before
+  signalling and after confirmation across every requested port, guarding against PID reuse.
+  macOS has only one-second start resolution, so processes younger than two seconds
+  are refused rather than treated as safely unique.
+- A PID holding any ignored port is protected, including explicit port selection.
+- Success follows a bounded bind observation window; a replacement owner is
+  reported without being terminated. Checks cannot reserve a future bind.
+- Shutdown has a configurable Unix grace budget and a graceful-only mode.
+  Windows remains forceful, targets only one PID, and refuses graceful-only.
+- `doctor`, protocol/address selection, named services, strict standalone JSON
+  config, explicit workspace inheritance, `--confirm`, and read-only `--check`
+  reduce repeated manual investigation and project setup.
+- Optional local Docker inspection identifies container mappings and Compose
+  labels without stopping containers or starting Docker.
+- Invalid configuration and unverifiable reclamation fail visibly. Ignored
+  targets fail reclaim commands so chained startup cannot imply readiness.
+- `planReclaim()` and `--dry-run` evaluate the same policy as a real run without signalling or
+  prompting, so automation can see the outcome before it authorises one.
+- Reports are versioned (`schemaVersion`) and carry stable `ReasonCode` values plus non-elevating
+  `nextSteps`; `report.schema.json` defines the shape.
+- Configuration gains provenance (`config explain`), linting, migration, named profiles, worktree
+  scoping, and `serviceMeta`. Malformed input always fails visibly; `suggest-port` included.
+- `--force` is scoped to `init` and no longer aliases `--yes`, so it can never authorise a kill.
+- Read-only diagnosis widens with `inspect --all`, `explain --error-text`, `doctor --watch`,
+  `doctor --environment`, and a redacted `doctor --bundle`.
+- Endpoint declarations (`{port, host?, protocol?, label?}`) now constrain discovery and probes;
+  explicit `--host`/`--protocol` values override them, while process-wide protection still covers
+  every socket a PID owns.
+- `run` can wait for TCP/HTTP readiness, forwards termination signals, propagates the child's exit
+  status, and supports cancellation without disguising a failed launch as success.
+- `init` discovers ports statically from Next.js, Angular, Java, Gradle, Go, Vite, package scripts,
+  Compose and literal environment keys without executing project code.
+- Support bundles redact secret-shaped values as well as paths, and shell completion includes
+  services and profiles from the active configuration.
+- `--check --dry-run` is a non-mutating preflight: it reports the plan and exits 1 when any selected
+  port is not free. JSON mode emits a structured error document instead of plain-text usage on
+  configuration and argument failures.
+- Version 0.3 performance measurements below are historical, not 0.6 benchmarks.
+  Complete socket ownership, post-prompt revalidation, and release verification
+  deliberately add work. Metadata remains batched across selected PIDs.
+
+Background auto-killing, a GUI, and shipped standalone binaries remain deferred; 0.7.0 adds a
+process-launch wrapper (`run`), opt-in redacted conflict history, and a Node SEA configuration
+generator, but the binary itself is still built from source. Release readiness requires platform
+tests and package inspection; tag publishing is gated by the full existing OS/Node matrix.
+
 ## 1. Overview
 ### 1.1 The Problem
 When developing locally (Node.js, Python, Ruby, etc.), servers frequently crash or are stopped improperly, leaving the underlying process holding onto the port (e.g., `EADDRINUSE :::3000`). To fix this, developers must manually identify the process ID (PID) using tools like `lsof` or `netstat` and explicitly kill it. This interrupts workflow multiple times a day.

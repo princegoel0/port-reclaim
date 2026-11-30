@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "port-reclaim report",
+  "type": "object",
+  "required": ["schemaVersion", "ports"],
+  "properties": {
+    "schemaVersion": { "type": "integer", "const": 1 },
+    "ok": { "type": "boolean" },
+    "observedAt": { "type": "string", "format": "date-time" },
+    "policy": { "type": "string", "enum": ["default", "yes", "confirm", "same-project-only"] },
+    "match": { "type": "string" },
+    "error": { "type": "string" },
+    "ports": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "required": ["port", "state", "processes", "host"],
+        "properties": {
+          "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+          "state": {
+            "type": "string",
+            "enum": ["free", "occupied", "invisible", "unverifiable", "protected", "host-occupied", "released", "declined", "refused", "restarted", "failed"]
+          },
+          "observedState": {
+            "type": "string",
+            "enum": ["free", "occupied", "invisible", "unverifiable", "host-occupied"]
+          },
+          "protected": { "type": "boolean" },
+          "action": {
+            "type": "string",
+            "enum": ["would-reclaim", "would-confirm", "would-refuse", "no-action"]
+          },
+          "reasonCode": {
+            "enum": [
+              "PORT_FREE",
+              "PROTECTED_PORT",
+              "PROTECTED_PROCESS_PORT",
+              "FOREIGN_PROJECT",
+              "SAME_PROJECT",
+              "DATA_SERVICE",
+              "DOCKER_PROCESS",
+              "SYSTEM_PID",
+              "SELF_PID",
+              "IDENTITY_UNAVAILABLE",
+              "IDENTITY_CHANGED",
+              "OWNER_NOT_VISIBLE",
+              "UNVERIFIABLE_BIND",
+              "HOST_OCCUPIED",
+              "REPLACEMENT_DETECTED",
+              "DECLINED_BY_USER",
+              "DECLINED_NONINTERACTIVE",
+              "DECLINED_SAME_PROJECT_ONLY",
+              "CONFIRMATION_REQUIRED",
+              "RELEASED",
+              "STILL_OCCUPIED",
+              "TERMINATION_FAILED",
+              "CANCELLED"
+            ]
+          },
+          "reason": { "type": "string" },
+          "affectedPorts": { "type": "array", "items": { "type": "integer" } },
+          "observedAt": { "type": "string", "format": "date-time" },
+          "message": { "type": "string" },
+          "nextSteps": { "type": "array", "items": { "type": "string" } },
+          "processes": { "type": "array" },
+          "host": { "type": ["object", "null"] },
+          "containers": { "type": "array" },
+          "warnings": { "type": "array", "items": { "type": "string" } }
+        }
+      }
+    }
+  }
+}

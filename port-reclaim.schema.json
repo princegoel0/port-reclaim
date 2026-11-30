@@ -1,0 +1,76 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "port-reclaim configuration",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "ports": { "$ref": "#/$defs/ports" },
+    "ignore": { "$ref": "#/$defs/ports" },
+    "services": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-zA-Z][\\w-]*$", "not": { "enum": ["doctor", "config", "init", "inspect", "explain", "run", "suggest-port", "completion", "history"] } },
+      "additionalProperties": { "allOf": [{ "$ref": "#/$defs/ports" }], "minItems": 1 }
+    },
+    "profiles": {
+      "type": "object",
+      "propertyNames": { "pattern": "^[a-zA-Z][\\w-]*$" },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "ports": { "$ref": "#/$defs/ports" },
+          "ignore": { "$ref": "#/$defs/ports" },
+          "services": { "type": "array", "items": { "type": "string", "pattern": "^[a-zA-Z][\\w-]*$" } }
+        }
+      }
+    },
+    "serviceMeta": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "description": { "type": "string" },
+          "protocol": { "type": "string", "enum": ["tcp", "udp"] },
+          "shared": { "type": "boolean" }
+        }
+      }
+    },
+    "worktrees": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "ports": { "$ref": "#/$defs/ports" },
+          "services": { "type": "array", "items": { "type": "string", "pattern": "^[a-zA-Z][\\w-]*$" } },
+          "profile": { "type": "string" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "portEntry": {
+      "oneOf": [
+        { "type": "integer", "minimum": 1, "maximum": 65535 },
+        { "type": "string", "pattern": "^0*(?:[1-9][0-9]{0,3}|[1-5][0-9]{4}|6[0-4][0-9]{3}|65[0-4][0-9]{2}|655[0-2][0-9]|6553[0-5])$" },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["port"],
+          "properties": {
+            "port": { "type": "integer", "minimum": 1, "maximum": 65535 },
+            "protocol": { "type": "string", "enum": ["tcp", "udp"] },
+            "host": { "anyOf": [{ "type": "string", "format": "ipv4" }, { "type": "string", "format": "ipv6" }] },
+            "label": { "type": "string" }
+          }
+        }
+      ]
+    },
+    "ports": {
+      "type": "array",
+      "items": { "$ref": "#/$defs/portEntry" }
+    }
+  }
+}

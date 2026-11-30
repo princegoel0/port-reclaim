@@ -17,16 +17,17 @@ interface Calls {
 
 function fakeRunner(byPort: Record<number, PortProcess[]>, probeState: PortState = "free", listening: PortProcess[] = [], host: HostListener | null = null): { runner: ProcessRunner; calls: Calls } {
   const calls: Calls = { discovered: [], terminated: [], probed: [], patterns: [] };
+  const identify = (entry: PortProcess): PortProcess => entry.identity ? entry : { ...entry, identity: `test:${entry.pid}` };
   return {
     calls,
     runner: {
       async discover(port) {
         calls.discovered.push(port);
-        return byPort[port] ?? [];
+        return (byPort[port] ?? listening.filter((entry) => entry.ports?.includes(port))).map(identify).filter((entry) => !calls.terminated.includes(entry.pid));
       },
       async discoverListening(match) {
         calls.patterns.push(match.source);
-        return listening;
+        return listening.map(identify);
       },
       async terminate(pid) {
         calls.terminated.push(pid);
@@ -64,7 +65,7 @@ test("exits 0 when all ports are free", async () => {
   const output = capture();
   try {
     assert.equal(await main(["3000", "5173"], runner), 0);
-    assert.deepEqual(calls.discovered, [3000, 5173]);
+    assert.deepEqual(calls.discovered.slice(0, 2), [3000, 5173]);
     assert.deepEqual(calls.terminated, []);
   } finally {
     output.restore();
@@ -97,12 +98,13 @@ test("reports a Windows-side listener under WSL2 NAT and still succeeds", async 
   }
 });
 
-test("does not probe ports that already have visible processes", async () => {
+test("verifies release after terminating visible processes", async () => {
   const { runner, calls } = fakeRunner({ 3000: [{ pid: 42, name: "node", cwd: process.cwd() }] });
   const output = capture();
   try {
     assert.equal(await main(["3000"], runner), 0);
-    assert.deepEqual(calls.probed, []);
+    assert.ok(calls.probed.length >= 2);
+    assert.ok(calls.probed.every((port) => port === 3000));
     assert.deepEqual(calls.terminated, [42]);
   } finally {
     output.restore();
@@ -219,8 +221,8 @@ test("skips ports protected by .reclaimignore in the current directory", async (
   try {
     await writeFile(path.join(dir, ".reclaimignore"), "5432\n");
     process.chdir(dir);
-    assert.equal(await main(["5432"], runner), 0);
-    assert.deepEqual(calls.discovered, []);
+    assert.equal(await main(["5432"], runner), 1);
+    assert.ok(calls.discovered.length > 0);
     assert.match(output.log.join("\n"), /protected/);
   } finally {
     process.chdir(originalCwd);
@@ -291,12 +293,41 @@ test("--json with --match groups the matched processes by port", async () => {
   }
 });
 
+test("--json emits a structured document when discovery fails", async () => {
+  const { runner } = fakeRunner({});
+  runner.discover = async () => { throw new Error("socket table failed"); };
+  const output = capture();
+  try {
+    assert.equal(await main(["3000", "--json"], runner), 1);
+    const report = JSON.parse(output.log.join(""));
+    assert.deepEqual(report.ports, []);
+    assert.match(report.error, /socket table failed/);
+  } finally {
+    output.restore();
+  }
+});
+
+test("--json with --match emits a structured document when name discovery fails", async () => {
+  const { runner } = fakeRunner({});
+  runner.discoverListening = async () => { throw new Error("process lookup failed"); };
+  const output = capture();
+  try {
+    assert.equal(await main(["--match", "node", "--json"], runner), 1);
+    const report = JSON.parse(output.log.join(""));
+    assert.equal(report.match, "node");
+    assert.deepEqual(report.ports, []);
+    assert.match(report.error, /process lookup failed/);
+  } finally {
+    output.restore();
+  }
+});
+
 test("--json cannot be combined with --yes", async () => {
   const { runner } = fakeRunner({});
   const output = capture();
   try {
     assert.equal(await main(["3000", "--json", "--yes"], runner), 2);
-    assert.match(output.error.join("\n"), /only reports and never terminates/);
+    assert.match(JSON.parse(output.log.join("")).error, /only report and never terminate/);
   } finally {
     output.restore();
   }
@@ -308,7 +339,7 @@ test("--match reclaims every port a matching process holds and kills it once", a
   try {
     assert.equal(await main(["--match", "next-server", "--yes"], runner), 0);
     assert.deepEqual(calls.patterns, ["next-server"]);
-    assert.deepEqual(calls.discovered, []);
+    assert.ok(calls.discovered.length > 0);
     assert.deepEqual(calls.terminated, [77]);
     assert.match(output.log.join("\n"), /Released ports 3000, 5173 from next-server \(PID 77\)/);
   } finally {
@@ -338,7 +369,7 @@ test("--match skips a process holding a protected port", async () => {
   try {
     await writeFile(path.join(dir, ".reclaimignore"), "5432\n");
     process.chdir(dir);
-    assert.equal(await main(["--match", "postgres", "--yes"], runner), 0);
+    assert.equal(await main(["--match", "postgres", "--yes"], runner), 1);
     assert.deepEqual(calls.terminated, []);
     assert.match(output.log.join("\n"), /protected/);
   } finally {
@@ -401,5 +432,70 @@ test("colour codes reach a terminal and --no-color suppresses them", async () =>
     Object.defineProperty(process.stdout, "isTTY", { value: originalTty, configurable: true });
     if (originalNoColor === undefined) delete process.env.NO_COLOR;
     else process.env.NO_COLOR = originalNoColor;
+  }
+});
+
+test("--check is read-only and fails for occupied, unknown, and host-side conflicts", async () => {
+  for (const [setup, expected] of [
+    [fakeRunner({}), 0],
+    [fakeRunner({ 3000: [{ pid: 42, name: "node", cwd: process.cwd() }] }), 1],
+    [fakeRunner({}, "unknown"), 1],
+    [fakeRunner({}, "free", [], { pid: 90, name: "node", protocol: "tcp", kind: "windows" }), 1],
+  ] as const) {
+    const output = capture();
+    try {
+      assert.equal(await main(["3000", "--check", "--json"], setup.runner), expected);
+      assert.doesNotThrow(() => JSON.parse(output.log.join("")));
+      assert.deepEqual(setup.calls.terminated, []);
+    } finally { output.restore(); }
+  }
+});
+
+test("doctor is read-only and includes optional diagnostics in valid JSON", async () => {
+  const { runner, calls } = fakeRunner({ 3000: [{ pid: 42, name: "node" }] });
+  runner.parent = async () => ({ pid: 20, name: "nodemon" });
+  runner.containers = async () => [{ id: "abcdef", name: "web", service: "frontend", port: 3000, protocol: "tcp", host: "0.0.0.0" }];
+  const output = capture();
+  try {
+    assert.equal(await main(["doctor", "3000", "--json", "--docker"], runner), 0);
+    const report = JSON.parse(output.log.join(""));
+    assert.equal(report.ports[0].processes[0].parent.name, "nodemon");
+    assert.equal(report.ports[0].containers[0].service, "frontend");
+    assert.deepEqual(calls.terminated, []);
+  } finally { output.restore(); }
+});
+
+test("--confirm suppresses automatic termination and conflicts with --yes", async () => {
+  const { runner, calls } = fakeRunner({ 3000: [{ pid: 42, name: "node", cwd: process.cwd() }] });
+  const output = capture();
+  try {
+    assert.equal(await main(["3000", "--confirm"], runner), 1);
+    assert.equal(await main(["3000", "--confirm", "--yes"], runner), 2);
+    assert.equal(await main(["doctor", "3000", "--yes"], runner), 2);
+    assert.equal(await main(["3000", "--docker"], runner), 2);
+    assert.deepEqual(calls.terminated, []);
+  } finally { output.restore(); }
+});
+
+test("named services resolve from standalone config and malformed protection aborts first", async () => {
+  const dir = await mkdtemp(path.join(tmpdir(), "port-reclaim-"));
+  const originalCwd = process.cwd();
+  const { runner, calls } = fakeRunner({});
+  const output = capture();
+  try {
+    process.chdir(dir);
+    const file = path.join(dir, "port-reclaim.config.json");
+    await writeFile(file, '{"services":{"web":[3000],"api":[8000]}}');
+    assert.equal(await main(["web", "api", "--check"], runner), 0);
+    assert.deepEqual(calls.discovered, [3000, 8000]);
+    calls.discovered.length = 0;
+    await writeFile(file, '{"ignore":"5432"}');
+    assert.equal(await main(["3000", "--yes"], runner), 2);
+    assert.deepEqual(calls.discovered, []);
+    assert.deepEqual(calls.terminated, []);
+  } finally {
+    process.chdir(originalCwd);
+    await rm(dir, { recursive: true, force: true });
+    output.restore();
   }
 });
